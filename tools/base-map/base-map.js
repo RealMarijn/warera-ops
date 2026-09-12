@@ -7,19 +7,28 @@
 // (region positions + names, from region.getRegionsObject) and does the join + drawing + the
 // "something new lit up" diff that drives the notification toasts.
 //
+// Also badges a region ON COOLDOWN (can't start a new upgrade/downgrade yet) — independent of
+// active/pending/disabled status, so this can show up alone on an otherwise-unremarkable disabled
+// base/bunker. Cooldown length itself (8h default; shorter for a base under a
+// militarist/expansionist ruling party) is resolved server-side — see BACKEND_API.md's `c` field.
+//
+// Zoomed out far enough to see the whole map, up to ~700 badges at once is unreadable — bases/
+// bunkers are thinned by zoom level (highest upgrade level shown first, see visibleBadgeCount()),
+// down to a handful at the lowest zoom. Resistance isn't thinned (out of scope so far).
+//
 // Same overlay technique as tools/dmg-lines/map.js: an SVG injected INTO the MapLibre container,
 // reprojected on every map render. This engine has no chrome.runtime access (MAIN world), so ALL
 // backend data arrives via postMessage from the ISOLATED overlay.
 //
 // Messages (discriminator __wbm: "warera-base-map"):
 //   in  { kind:"config", enabled:{bases,bunkers} }   which layers to draw (already AND-ed with login)
-//   in  { kind:"data",   bases?, bunkers? }           status maps { regionId: {s,l,t?} }; layer omitted = unchanged
+//   in  { kind:"data",   bases?, bunkers? }           status maps { regionId: {s,l,t?,c?} }; layer omitted = unchanged
 //   out { kind:"notify", items:[{layer,regionId,name,status,t,level}] }  newly active/pending regions
 (() => {
   "use strict";
   if (window.top !== window) return;
-  try { document.documentElement.dataset.wbmEngine = "0.10.1"; } catch (_) {}
-  console.log("[WBM] base-map.js engine v0.10.1 loaded");
+  try { document.documentElement.dataset.wbmEngine = "0.12.0"; } catch (_) {}
+  console.log("[WBM] base-map.js engine v0.12.0 loaded");
 
   const CHANNEL = "warera-base-map";
   const NS = "http://www.w3.org/2000/svg";
@@ -45,6 +54,9 @@
   const prev = { bases: null, bunkers: null };            // Set<regionId> of last-seen relevant regions (bases/bunkers only — resistance has no toast/notify)
   let regions = {};                                       // regionId -> { pos:[lng,lat], name }
   let wantSample = false;                                 // overlay asked for a real region (test toast link)
+  // Per-layer rank (0 = shown first when zoomed out) — recomputed in reconcile() whenever the
+  // underlying data changes, consumed by draw()'s zoom-based thinning. See visibleBadgeCount().
+  let badgeRank = { bases: new Map(), bunkers: new Map() };
 
   // ---- tRPC (page context, auth cookies) — region geometry only ---------
   const trpcGet = async (proc, input) => {
@@ -116,6 +128,28 @@
     } catch (_) {
       return false;
     }
+  };
+
+  // Badges sit a bit below the map's own projected point — WarEra draws each region's name label
+  // right at that point, and a badge centered on the same spot sat directly on top of it.
+  const LABEL_CLEARANCE_Y = 16;
+
+  // Showing every active/pending/cooldown base or bunker at once (up to ~700 regions) is
+  // unreadable once zoomed out far enough to see the whole map — same problem
+  // tools/dmg-lines/map.js already solves for country flags, solved the same way here: rank by
+  // upgrade level (the closest thing to an "importance" signal available for a base/bunker) and
+  // reveal more of them as you zoom in. Tuned by eye, not reverse-engineered from anything WarEra
+  // itself does (its own map has no bases/bunkers view at all).
+  const ZOOM_FEWEST_BADGES = 1.5;
+  const ZOOM_ALL_BADGES = 4.5;
+  const MIN_BADGES_SHOWN = 6;
+  const visibleBadgeCount = (total) => {
+    if (!total) return 0;
+    const zoom = map.getZoom();
+    if (zoom >= ZOOM_ALL_BADGES) return total;
+    if (zoom <= ZOOM_FEWEST_BADGES) return Math.min(total, MIN_BADGES_SHOWN);
+    const frac = (zoom - ZOOM_FEWEST_BADGES) / (ZOOM_ALL_BADGES - ZOOM_FEWEST_BADGES);
+    return Math.round(MIN_BADGES_SHOWN + frac * (total - MIN_BADGES_SHOWN));
   };
 
   // ---- cross-engine badge layout (shared with tools/sr-map/sr-map.js) ---
@@ -283,6 +317,13 @@
   const ICON_SCALE = { bases: 0.121, bunkers: 0.1334, resistance: 0.1238 };
   const BIG_FILL = "#0b0d12"; // near-black, matches the corner level-bubble's own dark fill
 
+  // Standard MDI "clock-outline" glyph — the "you have to wait" marker for an
+  // active upgrade/downgrade cooldown, mirrored opposite the level bubble.
+  const CLOCK_ICON_D =
+    "M12,20A8,8 0 0,0 20,12A8,8 0 0,0 12,4A8,8 0 0,0 4,12A8,8 0 0,0 12,20M12,2A10,10 0 0,1 22,12A10,10 " +
+    "0 0,1 12,22C6.47,22 2,17.5 2,12A10,10 0 0,1 12,2M12.5,7V12.25L17,14.92L16.25,16.15L11,13V7H12.5Z";
+  const COOLDOWN_COLOR = "#ffd23f"; // warm amber — reads as "waiting", distinct from any layer color
+
   const makeIconPath = (layer, d) => {
     const path = document.createElementNS(NS, "path");
     path.setAttribute("d", d);
@@ -356,8 +397,27 @@
     lvlText.setAttribute("font-size", "8");
     lvlText.setAttribute("font-weight", "700");
     lvlText.setAttribute("fill", "#fff");
-    // Live countdown label below the badge (pending only). A dark halo via
-    // paint-order keeps it legible over any map colour.
+    // Cooldown ("wait to upgrade/downgrade again") bubble, mirrored opposite
+    // the level bubble — same dark-circle-with-white-border language, a
+    // clock glyph instead of text. Shown regardless of active/pending/
+    // disabled status (see reconcile()'s cooldownUntil handling), so this
+    // can appear alone on a disabled base/bunker that has no level bubble
+    // reason to be visible otherwise.
+    const cdBg = document.createElementNS(NS, "circle");
+    cdBg.setAttribute("cx", "-8"); cdBg.setAttribute("cy", "-8"); cdBg.setAttribute("r", "6");
+    cdBg.setAttribute("fill", "#0b0d12");
+    cdBg.setAttribute("stroke", "#fff");
+    cdBg.setAttribute("stroke-width", "1");
+    cdBg.style.display = "none";
+    const cdIcon = document.createElementNS(NS, "path");
+    cdIcon.setAttribute("d", CLOCK_ICON_D);
+    cdIcon.setAttribute("fill", COOLDOWN_COLOR);
+    cdIcon.setAttribute("transform", "translate(-8 -8) scale(0.42) translate(-12 -12)");
+    cdIcon.style.display = "none";
+    // Live countdown label below the badge (pending-activation OR cooldown —
+    // see updateBadge, which picks whichever is more relevant rather than
+    // showing both at once). A dark halo via paint-order keeps it legible
+    // over any map colour.
     const cd = document.createElementNS(NS, "text");
     cd.setAttribute("x", "0"); cd.setAttribute("y", "20");
     cd.setAttribute("text-anchor", "middle");
@@ -371,8 +431,8 @@
     cd.setAttribute("paint-order", "stroke");
     cd.style.display = "none";
     const title = document.createElementNS(NS, "title");
-    g.append(ring, bigWrap, lvlBg, lvlText, cd, title);
-    return { g, big, small, ring, lvlBg, lvlText, cd, title };
+    g.append(ring, bigWrap, lvlBg, lvlText, cdBg, cdIcon, cd, title);
+    return { g, big, small, ring, lvlBg, lvlText, cdBg, cdIcon, cd, title };
   };
 
   // Compact, ticking countdown: "3h 12m" / "12m 04s" / "45s" / "now".
@@ -385,6 +445,21 @@
     if (h > 0) return h + "h " + m + "m";
     if (m > 0) return m + "m " + String(s).padStart(2, "0") + "s";
     return s + "s";
+  };
+
+  // Which countdown reason to show in the one text slot below the badge —
+  // pending-activation wins over cooldown when both apply (right after
+  // starting a fresh upgrade, its construction and cooldown windows both
+  // start from the same moment), so the badge never has to stack two lines.
+  // Both variants are labelled — confirmed live that an unlabelled bare
+  // number reads as a cooldown regardless of which one it actually is,
+  // especially since the two can be wildly different lengths (activation is
+  // WarEra's own construction ETA, independent of and sometimes much longer
+  // than the 8h/4h/2h cooldown window).
+  const countdownInfo = (d) => {
+    if (d.status === "p" && d.t) return { kind: "pending", text: "Active in " + fmtCountdown(d.t) };
+    if (d.cooldownUntil) return { kind: "cooldown", text: "Cooldown " + fmtCountdown(d.cooldownUntil) };
+    return null;
   };
 
   const updateBadge = (b, d) => {
@@ -421,22 +496,35 @@
     b.big.setAttribute("stroke", meta.color);
     b.small.setAttribute("fill", meta.color);
     b.ring.setAttribute("stroke", meta.color);
-    const when = pending ? "activating" + (d.t ? " in " + fmtCountdown(d.t) : "") : "active";
-    b.title.textContent = `${meta.label} — ${when} · lvl ${d.level ?? "?"}`;
+    const when = pending ? "activating" + (d.t ? " in " + fmtCountdown(d.t) : "")
+      : d.status === "d" ? "disabled" : "active";
+    const cooldownNote = d.cooldownUntil
+      ? ` — cooldown (can't upgrade/downgrade again for ${fmtCountdown(d.cooldownUntil)})`
+      : "";
+    b.title.textContent = `${meta.label} — ${when} · lvl ${d.level ?? "?"}${cooldownNote}`;
     const hasLvl = d.level != null;
     b.lvlText.textContent = hasLvl ? String(d.level) : "";
     b.lvlBg.style.display = hasLvl ? "" : "none";
     b.lvlText.style.display = hasLvl ? "" : "none";
-    // Countdown label (pending + known activation time only).
-    if (pending && d.t) { b.cd.style.display = ""; b.cd.textContent = fmtCountdown(d.t); }
-    else { b.cd.style.display = "none"; b.cd.textContent = ""; }
+    b.cdBg.style.display = d.cooldownUntil ? "" : "none";
+    b.cdIcon.style.display = d.cooldownUntil ? "" : "none";
+    const info = countdownInfo(d);
+    if (info) {
+      b.cd.style.display = "";
+      b.cd.textContent = info.text;
+    } else {
+      b.cd.style.display = "none";
+      b.cd.textContent = "";
+    }
   };
 
-  // Re-tick the countdown labels once a second (cheap: a handful of pending badges).
+  // Re-tick the countdown labels once a second (cheap: a handful of pending/cooldown badges).
   const updateCountdowns = () => {
     for (const b of badges.values()) {
       const d = b.d;
-      if (d && d.status === "p" && d.t && b.g.style.display !== "none") b.cd.textContent = fmtCountdown(d.t);
+      if (!d || b.g.style.display === "none") continue;
+      const info = countdownInfo(d);
+      if (info) b.cd.textContent = info.text;
     }
   };
 
@@ -450,11 +538,17 @@
       const statuses = data[layer];
       for (const id in statuses) {
         const st = statuses[id];
-        if (!st || !RELEVANT.has(st.s)) continue;
+        if (!st) continue;
+        // A cooldown blocks starting the *next* upgrade/downgrade regardless of the current
+        // status — so a region on cooldown is worth showing even when disabled (not otherwise
+        // RELEVANT), and not shown once the cooldown timestamp itself has passed.
+        const cooldownUntil = st.c && new Date(st.c).getTime() > Date.now() ? st.c : null;
+        if (!RELEVANT.has(st.s) && !cooldownUntil) continue;
         const geo = regions[id];
         if (!geo || !Array.isArray(geo.pos)) continue; // no position → can't place it
         desired.set(layer + ":" + id, {
-          layer, regionId: id, status: st.s, t: st.t, level: st.l, pos: geo.pos, name: geo.name || id,
+          layer, regionId: id, status: st.s, t: st.t, level: st.l, cooldownUntil,
+          pos: geo.pos, name: geo.name || id,
         });
         activeByLayer[layer].add(id);
       }
@@ -483,6 +577,16 @@
       b.d = d;
       updateBadge(b, d);
     }
+    // Rank each layer's badges by level (highest first) so draw()'s zoom-based thinning always
+    // drops the same, least-notable ones first rather than an arbitrary/changing subset — computed
+    // here (only runs when the data actually changes) rather than in draw() (runs every map frame).
+    const nextRank = { bases: new Map(), bunkers: new Map() };
+    for (const layer of LAYERS) {
+      const entries = Array.from(desired.values()).filter((d) => d.layer === layer);
+      entries.sort((a, b) => (b.level ?? -1) - (a.level ?? -1) || (a.regionId < b.regionId ? -1 : 1));
+      entries.forEach((d, i) => nextRank[layer].set(d.regionId, i));
+    }
+    badgeRank = nextRank;
     // Publish before draw() so this same call's own positioning already sees
     // the up-to-date set (and so sr-map.js, listening for the change event,
     // repositions its own badges around ours too).
@@ -498,13 +602,25 @@
     let cw = window.innerWidth, ch = window.innerHeight;
     try { const cv = map.getCanvas(); if (cv) { cw = cv.clientWidth || cw; ch = cv.clientHeight || ch; } } catch (_) {}
     const M = 24; // cull margin
+    // Only bases/bunkers get zoom-thinned (resistance isn't in badgeRank, so the lookup below is
+    // simply skipped for it) — the user only asked to cap these two, and resistance's own count is
+    // a separate concern that hasn't come up.
+    const visibleCount = {
+      bases: visibleBadgeCount(badgeRank.bases.size),
+      bunkers: visibleBadgeCount(badgeRank.bunkers.size),
+    };
     for (const b of badges.values()) {
       const d = b.d; if (!d) continue;
+      const cap = visibleCount[d.layer];
+      if (cap !== undefined) {
+        const rank = badgeRank[d.layer].get(d.regionId);
+        if (rank !== undefined && rank >= cap) { b.g.style.display = "none"; continue; }
+      }
       if (isOccludedOnGlobe(d.pos)) { b.g.style.display = "none"; continue; }
       const p = map.project(d.pos);
       if (p.x < -M || p.y < -M || p.x > cw + M || p.y > ch + M) { b.g.style.display = "none"; continue; }
       const [ox, oy] = badgeOffset(d.layer, d.regionId);
-      b.g.setAttribute("transform", `translate(${p.x + ox} ${p.y + oy})`);
+      b.g.setAttribute("transform", `translate(${p.x + ox} ${p.y + LABEL_CLEARANCE_Y + oy})`);
       b.g.style.display = "";
     }
   };

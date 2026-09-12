@@ -168,7 +168,11 @@
         transition: max-height 0.24s ease, opacity 0.18s ease, margin 0.24s ease;
       }
       .submenu.open {
-        max-height: 520px;
+        /* menu.js sets an exact inline max-height (from scrollHeight) as soon as a group opens —
+           this is just a generous fallback so a group isn't stuck fully collapsed if that ever
+           doesn't run. Do not rely on this value alone: it silently clipped the map group mid-row
+           once enough toggles were added to exceed whatever number was here before. */
+        max-height: 2000px;
         opacity: 1;
         margin-bottom: 4px;
         border-color: rgba(255, 255, 255, 0.07);

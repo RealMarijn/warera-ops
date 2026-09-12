@@ -105,6 +105,10 @@ function applyAuthGate(loggedIn) {
   for (const row of authGatedRows) row.hidden = authGated;
   updateMapCount();
   updateBattleCount();
+  // Rows just appeared/disappeared — if either group happens to already be open, its pinned
+  // max-height (set from scrollHeight when it was opened) is now stale.
+  refreshOpenSubmenuHeight(mapSubmenu);
+  refreshOpenSubmenuHeight(battleSubmenu);
 }
 
 function updateMapCount() {
@@ -114,10 +118,25 @@ function updateMapCount() {
   mapCountEl.hidden = n === 0;
 }
 
+// Sets the submenu's max-height from its real content height (scrollHeight) rather than a fixed
+// CSS number — the fixed 520px this used to be pinned to quietly clipped mid-row once enough
+// toggles (war priority, capitals/unlinked regions, ...) pushed the map group past it. Also called
+// whenever a row's hidden state changes (see applyAuthGate) so an already-open group doesn't stay
+// sized for however many rows happened to be visible when it was opened.
+function setSubmenuOpen(btn, submenu, open) {
+  submenu.classList.toggle("open", open);
+  submenu.style.maxHeight = open ? `${submenu.scrollHeight}px` : "0";
+  btn.setAttribute("aria-expanded", open ? "true" : "false");
+}
+function refreshOpenSubmenuHeight(submenu) {
+  if (submenu && submenu.classList.contains("open")) {
+    submenu.style.maxHeight = `${submenu.scrollHeight}px`;
+  }
+}
+
 if (mapBtn && mapSubmenu) {
   mapBtn.addEventListener("click", () => {
-    const open = mapSubmenu.classList.toggle("open");
-    mapBtn.setAttribute("aria-expanded", open ? "true" : "false");
+    setSubmenuOpen(mapBtn, mapSubmenu, !mapSubmenu.classList.contains("open"));
   });
 }
 for (const el of mapFeatureEls) el.addEventListener("change", updateMapCount);
@@ -142,8 +161,7 @@ function updateBattleCount() {
 
 if (battleBtn && battleSubmenu) {
   battleBtn.addEventListener("click", () => {
-    const open = battleSubmenu.classList.toggle("open");
-    battleBtn.setAttribute("aria-expanded", open ? "true" : "false");
+    setSubmenuOpen(battleBtn, battleSubmenu, !battleSubmenu.classList.contains("open"));
   });
 }
 for (const el of battleFeatureEls) el.addEventListener("change", updateBattleCount);
@@ -168,8 +186,7 @@ function updateInventoryCount() {
 
 if (inventoryBtn && inventorySubmenu) {
   inventoryBtn.addEventListener("click", () => {
-    const open = inventorySubmenu.classList.toggle("open");
-    inventoryBtn.setAttribute("aria-expanded", open ? "true" : "false");
+    setSubmenuOpen(inventoryBtn, inventorySubmenu, !inventorySubmenu.classList.contains("open"));
   });
 }
 for (const el of inventoryFeatureEls) el.addEventListener("change", updateInventoryCount);
