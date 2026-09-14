@@ -1,4 +1,8 @@
 // Feature: fills in rankings.* stat tiles on /user/:id that WarEra's own UI doesn't render.
+// Also adds a "Damage Today" tile from our whitelist-gated backend (see BACKEND_API.md's
+// users/daily-dmg entry) — proprietary data WarEra's own API doesn't expose. No popup toggle for
+// it: like the country page's tax/proxy tiles, it's always attempted and just doesn't appear for
+// a logged-out/non-whitelisted user or a user with no damage yet today.
 (function () {
   const RANK_HREF_PREFIX = "/rankings?rank=";
   const MARKER_ATTR = "data-warera-ops-tile";
@@ -7,6 +11,7 @@
 
   const ICONS = {
     userEliteCasesOpened: `<path d="M3 7l9-4 9 4-9 4-9-4z"></path><path d="M3 7v10l9 4 9-4V7"></path><path d="M12 11v10"></path><path d="M12 2.5l1.2 2.4 2.6.4-1.9 1.9.5 2.6-2.4-1.3-2.4 1.3.5-2.6-1.9-1.9 2.6-.4z" fill="currentColor" stroke="none"></path>`,
+    userDailyDmg: `<path d="M14.5 17.5L3 6V3h3l11.5 11.5"></path><path d="M13 19l6-6"></path><path d="M16 16l4 4"></path><path d="M19 21l2-2"></path>`,
   };
   const DEFAULT_ICON = `<circle cx="12" cy="12" r="9"></circle><path d="M12 7v6l4 2"></path>`;
 
@@ -30,11 +35,12 @@
     userEliteCasesOpened: "Elite cases opened",
     userHealth: "Health",
     userHunger: "Hunger",
+    userDailyDmg: "Damage Today",
   };
 
   // Ranking categories that don't correspond to a real WarEra leaderboard — clicking them
   // shouldn't navigate anywhere.
-  const NON_NAVIGABLE_KEYS = new Set(["userEliteCasesOpened", "userHealth", "userHunger"]);
+  const NON_NAVIGABLE_KEYS = new Set(["userEliteCasesOpened", "userHealth", "userHunger", "userDailyDmg"]);
 
   // `skills.health`/`skills.hunger` are bars, not a single number — show currentBarValue/value.
   function statFromBar(bar) {
@@ -54,6 +60,16 @@
     },
     { key: "userHealth", getStat: () => statFromBar(state.skills?.health) },
     { key: "userHunger", getStat: () => statFromBar(state.skills?.hunger) },
+    {
+      // Whitelist-gated backend call (see fetchDailyDmg below), not part of WarEra's own
+      // rankings.* payload — no popup toggle, this is always attempted like the tax/proxy tiles
+      // on the country page; it simply doesn't appear for a logged-out/non-whitelisted user.
+      key: "userDailyDmg",
+      getStat: () =>
+        state.dailyDmg
+          ? { value: state.dailyDmg.damage, tooltip: "Battle damage today (game day 02:00–02:00 UTC)." }
+          : undefined,
+    },
   ];
 
   // Loot breakdown shown on hover for tiles backed by a `case*` stats block.
@@ -84,6 +100,9 @@
     stats: null,
     skills: null,
     fetching: false,
+    // undefined = not fetched yet, null = fetched but logged out/not whitelisted/failed,
+    // { date, damage } once loaded — see fetchDailyDmg.
+    dailyDmg: undefined,
   };
 
   let active = false;
@@ -212,7 +231,7 @@
   function formatNumber(value) {
     if (typeof value !== "number") return "—";
     const abs = Math.abs(value);
-    if (abs >= 1_000_000) return `${(value / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`;
+    if (abs >= 1_000_000) return `${(value / 1_000_000).toFixed(2)}M`;
     if (abs >= 1_000) return `${(value / 1_000).toFixed(2).replace(/0$/, "").replace(/\.$/, "")}K`;
     return value.toLocaleString("en-US");
   }
@@ -297,6 +316,7 @@
 
       labelSpan.textContent = LABELS[key] || humanizeKey(key);
       numberSpan.textContent = stat?.display ?? formatNumber(stat?.value ?? null);
+      if (stat?.tooltip) tile.title = stat.tooltip;
       iconDiv.innerHTML =
         FULL_ICONS[key] ||
         `
@@ -352,6 +372,22 @@
     return tile;
   }
 
+  // Today's battle damage — whitelist-gated backend call (see BACKEND_API.md's users/daily-dmg
+  // entry), not something WarEra's own API exposes. "not_logged_in" (and any other failure) just
+  // means no data — the tile simply doesn't appear, same as the tax tiles on the country page.
+  async function fetchDailyDmg(userId) {
+    try {
+      const data = await browser.runtime.sendMessage({
+        type: "WARERA_OPS_AUTHED_FETCH",
+        path: `/api/ext/users/${userId}/daily-dmg`,
+        method: "GET",
+      });
+      state.dailyDmg = data && data.damage > 0 ? { date: data.date, damage: data.damage } : null;
+    } catch (err) {
+      state.dailyDmg = null;
+    }
+  }
+
   async function ensureRankingsFetched(userId) {
     if (state.userId === userId && state.rankings !== undefined) return;
     if (state.fetching) return;
@@ -360,6 +396,7 @@
     state.rankings = undefined;
     state.stats = null;
     state.skills = null;
+    state.dailyDmg = undefined;
 
     // WarEra's client-side router swaps the grid's real tiles but leaves our injected ones
     // alone (React doesn't know about them) — clear them now so stale numbers from the
@@ -368,17 +405,24 @@
     hideTooltip();
 
     try {
-      const raw = await browser.runtime.sendMessage({
-        type: "WARERA_OPS_FETCH",
-        endpoint: "user.getUserById",
-        params: { userId },
-      });
-      // tRPC endpoints normally wrap the payload as { result: { data: ... } };
-      // fall back to the raw object in case this API returns it unwrapped.
-      const payload = raw?.result?.data ?? raw;
-      state.rankings = payload?.rankings ?? null;
-      state.stats = payload?.stats ?? null;
-      state.skills = payload?.skills ?? null;
+      const [userResult] = await Promise.allSettled([
+        browser.runtime.sendMessage({
+          type: "WARERA_OPS_FETCH",
+          endpoint: "user.getUserById",
+          params: { userId },
+        }),
+        fetchDailyDmg(userId), // sets state.dailyDmg itself; failure here shouldn't fail the rankings fetch
+      ]);
+      if (userResult.status === "fulfilled") {
+        // tRPC endpoints normally wrap the payload as { result: { data: ... } };
+        // fall back to the raw object in case this API returns it unwrapped.
+        const payload = userResult.value?.result?.data ?? userResult.value;
+        state.rankings = payload?.rankings ?? null;
+        state.stats = payload?.stats ?? null;
+        state.skills = payload?.skills ?? null;
+      } else {
+        throw userResult.reason;
+      }
     } catch (err) {
       console.error("[WarEra Ops] failed to fetch user data", err);
       state.rankings = null;
@@ -453,6 +497,7 @@
     state.rankings = undefined;
     state.stats = null;
     state.skills = null;
+    state.dailyDmg = undefined;
     state.fetching = false;
 
     createTooltip();
@@ -471,6 +516,7 @@
         state.rankings = undefined;
         state.stats = null;
         state.skills = null;
+        state.dailyDmg = undefined;
         scheduleInject();
       }
     }, 800);
@@ -495,6 +541,7 @@
     state.rankings = undefined;
     state.stats = null;
     state.skills = null;
+    state.dailyDmg = undefined;
     state.fetching = false;
   }
 

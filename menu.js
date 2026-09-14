@@ -11,6 +11,7 @@
 //   battleBonusEnabled    -> the per-side damage-bonus breakdown on battle pages (battle-bonus.js)
 //   inventoryExportEnabled       -> the "Export JSON" button on the inventory page (inventory-export.js)
 //   accountInventoryValueEnabled -> total inventory value on country/MU account pages (account-inventory-value.js)
+//   intelFeedEnabled      -> third-party intel feed notifications (intel-feed.js), whitelist-gated
 const toggles = [
   { el: document.getElementById("toggle-stats"), key: "warera-ops-enabled", defaultOn: true },
   { el: document.getElementById("toggle-dmg"), key: "wdlEnabled", defaultOn: true },
@@ -33,6 +34,7 @@ const toggles = [
   // Inventory/account page features (watched by their own feature scripts).
   { el: document.getElementById("toggle-inventory-export"), key: "inventoryExportEnabled", defaultOn: true },
   { el: document.getElementById("toggle-account-value"), key: "accountInventoryValueEnabled", defaultOn: true },
+  { el: document.getElementById("toggle-intel"), key: "intelFeedEnabled", defaultOn: false },
 ];
 
 const keys = toggles.map((t) => t.key);
@@ -88,7 +90,7 @@ const mapCountEl = document.getElementById("map-count");
 // rows only exist for logged-in (approved) users. Hidden until auth resolves, and not counted in
 // the "N on" pill while hidden.
 const authGatedEls = new Set(
-  ["showBasesEnabled", "showBunkersEnabled", "showResistanceEnabled", "showProxyEnabled", "battleBonusEnabled"]
+  ["showBasesEnabled", "showBunkersEnabled", "showResistanceEnabled", "showProxyEnabled", "battleBonusEnabled", "intelFeedEnabled"]
     .map((k) => toggles.find((t) => t.key === k)?.el).filter(Boolean),
 );
 const authGatedRows = [
@@ -97,6 +99,7 @@ const authGatedRows = [
   document.getElementById("row-resistance"),
   document.getElementById("row-proxy"),
   document.getElementById("row-battle-bonus"),
+  document.getElementById("row-intel"),
 ].filter(Boolean);
 let authGated = true; // assume not-approved until WARERA_OPS_AUTH_STATUS says otherwise
 

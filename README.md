@@ -12,6 +12,7 @@ A browser extension (Firefox and Chrome, Manifest V3) that adds extra stats, a l
   - [Country & MU](#country--mu)
   - [Battles](#battles)
   - [Map](#map)
+  - [Notifications](#notifications)
   - [Extension controls](#extension-controls)
 - [Signing in with Discord](#signing-in-with-discord)
 - [Installing](#installing)
@@ -29,7 +30,7 @@ A browser extension (Firefox and Chrome, Manifest V3) that adds extra stats, a l
 
 ### Profile & inventory
 
-- **Profile pages** — extra ranking tiles: Elite cases opened, Health, Hunger. Hover the elite cases tile for a loot rarity breakdown.
+- **Profile pages** — extra ranking tiles: Elite cases opened, Health, Hunger, Damage Today (whitelist-gated). Hover the elite cases tile for a loot rarity breakdown.
 - **Inventory page** — "Export JSON" button next to Craft/Dismantle, for your full items and equipment.
 
 ### Country & MU
@@ -54,6 +55,10 @@ A browser extension (Firefox and Chrome, Manifest V3) that adds extra stats, a l
 - **Proxy countries** (whitelist-gated) — flags puppet countries and shows the controlling ("origin") country's flag on the map.
 - **Priority lines** - shows the priority + duration & direction of wars between countries
 
+### Notifications
+
+- **Intel feed** (whitelist-gated) — toast notifications from a third-party WarEra-watching service: attack vectors, suspicious border activity, alliance/NAP changes, resistance spikes, sworn enemies, proxy takeovers, and new articles.
+
 ### Extension controls
 
 - **Popup menu** (toolbar icon) — toggle Extra stats, Damage tracker, Country damage, Core country colors, and Proxy countries directly; expand **Map features**, **Battle features**, or **Inventory** for the rest. Sign in with Discord here too, for features that need it.
@@ -65,14 +70,16 @@ A few features need data that isn't in WarEra's own public API, so they're serve
 - Military base, bunker, and resistance icons on the map
 - Daily/Weekly/Monthly Tax Revenue tiles on country pages
 - Proxy countries on the map, and the matching "(proxy of X)" badge on country pages
+- The Intel feed notifications
+- The Damage Today tile on profile pages
 
-Everything else in this extension (profile/country/MU/battle stats, the damage tracker, country damage, core country colors) works without signing in.
+Everything else in this extension (most profile/country/MU/battle stats, the damage tracker, country damage, core country colors) works without signing in.
 
 To sign in:
 
 1. Open the popup (click the WarEra Ops icon in your toolbar) and scroll to the bottom.
 2. Click **Login with Discord**. A new tab opens to complete the Discord login.
-3. If your Discord account is on the whitelist, the popup shows "Logged in as &lt;your name&gt;" and the gated rows (Military bases / Bunkers / Resistance / Proxy countries under Map features, and the tax tiles + proxy badge on country pages) become available.
+3. If your Discord account is on the whitelist, the popup shows "Logged in as &lt;your name&gt;" and the gated rows (Military bases / Bunkers / Resistance / Proxy countries under Map features, Intel feed, and the tax tiles + proxy badge on country pages + Damage Today tile on profile pages) become available.
 4. If it isn't, you'll see "That Discord account isn't on the WarEra Ops whitelist." — reach out to **RealMarijn** in-game or on Discord to request access.
 
 Click **Logout** in the popup at any time to sign out again; that immediately revokes the session on the server. See the [Privacy Policy](https://warera.realmarijn.nl/privacy) for exactly what's stored on each side.
