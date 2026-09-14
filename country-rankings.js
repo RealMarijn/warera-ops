@@ -1,7 +1,8 @@
 // Feature: adds a few specific rankings.*/top-level stats to the country page's rankings grid,
 // plus a small "(proxy of X)" badge next to the country's own name when it's currently flagged
 // as a proxy/puppet country (see BACKEND_API.md's countries/proxy entry — same whitelist-gated
-// backend the tax tiles below already use). Structurally the same tile-clone approach as
+// backend the tax tiles below already use). Also a Damage Today tile (countries/daily-dmg entry)
+// — hover it for the last 7 game days' breakdown. Structurally the same tile-clone approach as
 // rankings.js (user page) — kept as a separate file rather than a shared engine since the two
 // pages differ in enough specifics (tooltip support, allowed keys, endpoint/params) that a shared
 // abstraction wasn't worth the risk of touching the already-working user-page feature. If a third
@@ -21,12 +22,16 @@
   // all three tax tiles, differentiated by label/tooltip only.
   const TAX_ICON = `<circle cx="12" cy="12" r="9"></circle><line x1="12" y1="7" x2="12" y2="17"></line><path d="M15 9.5c0-1.5-1.3-2.5-3-2.5s-3 1-3 2.2c0 1.1.9 1.6 2 1.9l2 .5c1.1.3 2 .8 2 1.9 0 1.2-1.3 2.2-3 2.2s-3-1-3-2.5"></path>`;
 
+  // Same stroke-based sword icon as rankings.js's (user page) Damage Today tile.
+  const DAILY_DMG_ICON = `<path d="M14.5 17.5L3 6V3h3l11.5 11.5"></path><path d="M13 19l6-6"></path><path d="M16 16l4 4"></path><path d="M19 21l2-2"></path>`;
+
   const ICONS = {
     countryBounty: `<circle cx="12" cy="12" r="9"></circle><circle cx="12" cy="12" r="5"></circle><circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none"></circle>`,
     countryRegionDiff: `<path d="M12 3l9 18H3z"></path>`,
     taxDaily: TAX_ICON,
     taxWeekly: TAX_ICON,
     taxMonthly: TAX_ICON,
+    countryDailyDmg: DAILY_DMG_ICON,
   };
   const DEFAULT_ICON = `<circle cx="12" cy="12" r="9"></circle><path d="M12 7v6l4 2"></path>`;
 
@@ -36,10 +41,11 @@
     taxDaily: "Daily Tax",
     taxWeekly: "Weekly Tax",
     taxMonthly: "Monthly Tax",
+    countryDailyDmg: "Damage Today",
   };
 
-  // The tax tiles aren't real leaderboard categories — clicking shouldn't navigate.
-  const NON_NAVIGABLE_KEYS = new Set(["taxDaily", "taxWeekly", "taxMonthly"]);
+  // The tax/damage tiles aren't real leaderboard categories — clicking shouldn't navigate.
+  const NON_NAVIGABLE_KEYS = new Set(["taxDaily", "taxWeekly", "taxMonthly", "countryDailyDmg"]);
 
   // Tiles with no rank/tier of their own instead borrow the color of whichever
   // real, currently-visible tile is named here.
@@ -47,6 +53,7 @@
     taxDaily: "countryBounty",
     taxWeekly: "countryBounty",
     taxMonthly: "countryBounty",
+    countryDailyDmg: "countryBounty",
   };
 
   // Backend-derived tax revenue (see BACKEND_API.md's countries/tax entry) —
@@ -100,10 +107,30 @@
       getValue: () => roundOrUndefined(state.tax?.entry?.[TAX_FIELD.taxMonthly]),
       getTooltip: () => taxTooltip("taxMonthly"),
     },
+    {
+      // Whitelist-gated backend call (see fetchDailyDmg below), not part of WarEra's own
+      // rankings.* payload — no popup toggle, always attempted like the tax/proxy tiles above;
+      // simply doesn't appear for a logged-out/non-whitelisted country or one with no damage today.
+      key: "countryDailyDmg",
+      getValue: () => (state.dailyDmg && state.dailyDmg.damage > 0 ? state.dailyDmg.damage : undefined),
+      getTooltip: () => formatDailyDmgTooltip(state.dailyDmg?.history),
+    },
   ];
 
   function roundOrUndefined(v) {
     return typeof v === "number" ? Math.round(v) : undefined;
+  }
+
+  // Hover text for the Damage Today tile: a per-game-day breakdown (damage + fighter count) for
+  // the last week, same window the backend's /dailydmg Discord command and this endpoint both cap
+  // history at (see BACKEND_API.md's countries/daily-dmg entry). Newest first, matching the order
+  // the backend already returns it in.
+  function formatDailyDmgTooltip(history) {
+    if (!history || history.length === 0) return null;
+    const lines = history.map(
+      (h) => `${h.date}: ${formatNumber(h.damage)} (${h.fighters} fighter${h.fighters === 1 ? "" : "s"})`
+    );
+    return `Citizens' battle damage by game day (02:00–02:00 UTC):\n${lines.join("\n")}`;
   }
 
   const state = {
@@ -117,6 +144,9 @@
     // undefined = not fetched yet, null = fetched but this country isn't currently a proxy (or
     // logged out/failed), { originId, originName } once loaded — see fetchProxy.
     proxy: undefined,
+    // undefined = not fetched yet, null = fetched but logged out/not whitelisted/failed,
+    // { date, damage, fighters, history: [{date, damage, fighters}, ...] } once loaded — see fetchDailyDmg.
+    dailyDmg: undefined,
   };
 
   let active = false;
@@ -133,7 +163,7 @@
   function formatNumber(value) {
     if (typeof value !== "number") return "—";
     const abs = Math.abs(value);
-    if (abs >= 1_000_000) return `${(value / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`;
+    if (abs >= 1_000_000) return `${(value / 1_000_000).toFixed(2)}M`;
     if (abs >= 1_000) return `${(value / 1_000).toFixed(2).replace(/0$/, "").replace(/\.$/, "")}K`;
     return value.toLocaleString("en-US");
   }
@@ -307,6 +337,21 @@
     }
   }
 
+  // Citizens' aggregate battle damage — same whitelist-gated backend as fetchTax/fetchProxy above
+  // (see BACKEND_API.md's countries/daily-dmg entry).
+  async function fetchDailyDmg(countryId) {
+    try {
+      const data = await browser.runtime.sendMessage({
+        type: "WARERA_OPS_AUTHED_FETCH",
+        path: `/api/ext/countries/${countryId}/daily-dmg`,
+        method: "GET",
+      });
+      state.dailyDmg = data || null;
+    } catch (err) {
+      state.dailyDmg = null; // not logged in / not whitelisted / network failure — tile just doesn't show
+    }
+  }
+
   async function ensureRankingsFetched(countryId) {
     if (state.countryId === countryId && state.rankings !== undefined) return;
     if (state.fetching) return;
@@ -316,6 +361,7 @@
     state.payload = null;
     state.tax = undefined;
     state.proxy = undefined;
+    state.dailyDmg = undefined;
 
     // WarEra's client-side router swaps the grid's real tiles but leaves our injected ones
     // alone (React doesn't know about them) — clear them now so stale numbers from the
@@ -332,6 +378,7 @@
         }),
         fetchTax(countryId), // sets state.tax itself; failure here shouldn't fail the rankings fetch
         fetchProxy(countryId), // sets state.proxy itself; same reasoning
+        fetchDailyDmg(countryId), // sets state.dailyDmg itself; same reasoning
       ]);
       if (rankingsResult.status === "fulfilled") {
         const payload = rankingsResult.value?.result?.data ?? rankingsResult.value;

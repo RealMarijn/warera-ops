@@ -1,8 +1,10 @@
 // Feature: adds a few specific rankings.*/computed stats to the military unit (mu) page's
-// rankings grid. Same tile-clone approach as rankings.js/country-rankings.js — kept as its own
-// file for the same reason: each page type differs enough in specifics (allowed keys,
-// endpoint/params, computed stats) that a shared engine isn't worth the risk yet. If a fourth
-// page type shows up, this is the point to extract a common engine from these three.
+// rankings grid, including a whitelist-gated Damage Today tile (BACKEND_API.md's mus/daily-dmg
+// entry) — hover it for the last 7 game days' breakdown. Same tile-clone approach as
+// rankings.js/country-rankings.js — kept as its own file for the same reason: each page type
+// differs enough in specifics (allowed keys, endpoint/params, computed stats) that a shared
+// engine isn't worth the risk yet. If a fourth page type shows up, this is the point to extract a
+// common engine from these three.
 (function () {
   const RANK_HREF_PREFIX = "/rankings/mus?rank=";
   const MARKER_ATTR = "data-warera-ops-mu-tile";
@@ -13,6 +15,9 @@
   // "everything missing".
   const ALLOWED_RANKING_KEYS = new Set(["muBounty"]);
 
+  // Same stroke-based sword icon as rankings.js's (user page) Damage Today tile.
+  const DAILY_DMG_ICON = `<path d="M14.5 17.5L3 6V3h3l11.5 11.5"></path><path d="M13 19l6-6"></path><path d="M16 16l4 4"></path><path d="M19 21l2-2"></path>`;
+
   const ICONS = {
     muBounty: `<circle cx="12" cy="12" r="9"></circle><circle cx="12" cy="12" r="5"></circle><circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none"></circle>`,
     // Same coin-stack glyph WarEra's own muWealth tile uses.
@@ -20,6 +25,7 @@
     // WarEra's own pill (buff active) and pill-off (post-pill penalty) glyphs — filled, currentColor.
     inBuff: `<path d="M4.22,11.29L11.29,4.22C13.64,1.88 17.43,1.88 19.78,4.22C22.12,6.56 22.12,10.36 19.78,12.71L12.71,19.78C10.36,22.12 6.56,22.12 4.22,19.78C1.88,17.43 1.88,13.64 4.22,11.29M5.64,12.71C4.59,13.75 4.24,15.24 4.6,16.57L10.59,10.59L14.83,14.83L18.36,11.29C19.93,9.73 19.93,7.2 18.36,5.64C16.8,4.07 14.27,4.07 12.71,5.64L5.64,12.71Z" fill="currentColor" stroke="none"></path>`,
     inDebuff: `<path d="M22.11 21.46L2.39 1.73L1.11 3L6.81 8.7L4.22 11.29C1.88 13.64 1.88 17.43 4.22 19.78C6.56 22.12 10.36 22.12 12.71 19.78L15.3 17.19L20.84 22.73L22.11 21.46M4.6 16.57C4.24 15.24 4.59 13.75 5.64 12.71L8.23 10.12L9.64 11.53L4.6 16.57M10.78 7.58L9.36 6.16L11.29 4.22C13.64 1.88 17.43 1.88 19.78 4.22C22.12 6.56 22.12 10.36 19.78 12.71L17.85 14.65L16.43 13.23L18.36 11.29C19.93 9.73 19.93 7.2 18.36 5.64C16.8 4.07 14.27 4.07 12.71 5.64L10.78 7.58Z" fill="currentColor" stroke="none"></path>`,
+    muDailyDmg: DAILY_DMG_ICON,
   };
   const DEFAULT_ICON = `<circle cx="12" cy="12" r="9"></circle><path d="M12 7v6l4 2"></path>`;
 
@@ -28,14 +34,15 @@
     investedMoney: "Invested Money",
     inBuff: "In buff",
     inDebuff: "In debuff",
+    muDailyDmg: "Damage Today",
   };
 
   // Computed tiles that aren't real leaderboard categories — clicking shouldn't navigate.
-  const NON_NAVIGABLE_KEYS = new Set(["investedMoney", "inBuff", "inDebuff"]);
+  const NON_NAVIGABLE_KEYS = new Set(["investedMoney", "inBuff", "inDebuff", "muDailyDmg"]);
 
   // Tiles with no rank/tier of their own instead borrow the color of whichever real,
   // currently-visible tile is named here.
-  const COLOR_SOURCE_KEY = { investedMoney: "muWealth" };
+  const COLOR_SOURCE_KEY = { investedMoney: "muWealth", muDailyDmg: "muWealth" };
 
   // The buff/debuff tiles get an explicit WarEra green/red instead of borrowing a tier — colours
   // read straight off the game's own tier tiles (green tile) and its buff/debuff pill glyphs (red).
@@ -58,12 +65,36 @@
     { key: "investedMoney", getValue: () => sumInvestedMoney(state.payload) },
     { key: "inBuff", loading: true, getValue: () => state.memberBuff },
     { key: "inDebuff", loading: true, getValue: () => state.memberDebuff },
+    {
+      // Whitelist-gated backend call (see fetchDailyDmg below), not part of WarEra's own
+      // rankings.* payload — no popup toggle, always attempted like investedMoney above; simply
+      // doesn't appear for a logged-out/non-whitelisted MU or one with no damage today.
+      key: "muDailyDmg",
+      getValue: () => (state.dailyDmg && state.dailyDmg.damage > 0 ? state.dailyDmg.damage : undefined),
+      getTooltip: () => formatDailyDmgTooltip(state.dailyDmg?.history),
+    },
   ];
 
   // Value + placeholder for an extra tile: a loading tile with no count yet shows "Loading…".
   function extraDisplay(extra) {
     const value = extra.getValue();
-    return { value, displayText: extra.loading && value === undefined ? "Loading…" : null };
+    return {
+      value,
+      displayText: extra.loading && value === undefined ? "Loading…" : null,
+      tooltip: extra.getTooltip ? extra.getTooltip() : undefined,
+    };
+  }
+
+  // Hover text for the Damage Today tile: a per-game-day breakdown (damage + fighter count) for
+  // the last week, same window the backend's /dailydmg Discord command and this endpoint both cap
+  // history at (see BACKEND_API.md's mus/daily-dmg entry). Newest first, matching the order the
+  // backend already returns it in.
+  function formatDailyDmgTooltip(history) {
+    if (!history || history.length === 0) return null;
+    const lines = history.map(
+      (h) => `${h.date}: ${formatNumber(h.damage)} (${h.fighters} fighter${h.fighters === 1 ? "" : "s"})`
+    );
+    return `Members' battle damage by game day (02:00–02:00 UTC):\n${lines.join("\n")}`;
   }
 
   const state = {
@@ -73,6 +104,9 @@
     fetching: false,
     memberBuff: undefined,   // # members with an active attack buff (pill), undefined until scanned
     memberDebuff: undefined, // # members in the post-pill debuff window
+    // undefined = not fetched yet, null = fetched but logged out/not whitelisted/failed,
+    // { date, damage, fighters, history: [{date, damage, fighters}, ...] } once loaded — see fetchDailyDmg.
+    dailyDmg: undefined,
   };
 
   let active = false;
@@ -89,7 +123,7 @@
   function formatNumber(value) {
     if (typeof value !== "number") return "—";
     const abs = Math.abs(value);
-    if (abs >= 1_000_000) return `${(value / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`;
+    if (abs >= 1_000_000) return `${(value / 1_000_000).toFixed(2)}M`;
     if (abs >= 1_000) return `${(value / 1_000).toFixed(2).replace(/0$/, "").replace(/\.$/, "")}K`;
     return value.toLocaleString("en-US");
   }
@@ -172,6 +206,7 @@
 
       labelSpan.textContent = LABELS[key] || key;
       numberSpan.textContent = stat?.displayText != null ? stat.displayText : formatNumber(stat?.value ?? null);
+      if (stat?.tooltip) tile.title = stat.tooltip;
       iconDiv.innerHTML = `
         <svg viewBox="0 0 24 24" style="width:1em;height:1em;font-size:120%;filter:drop-shadow(black 1px 1px 0px);" fill="none" stroke="currentColor" stroke-width="2">
           ${ICONS[key] || DEFAULT_ICON}
@@ -260,6 +295,26 @@
     scheduleInject();
   }
 
+  // Members' aggregate battle damage — whitelist-gated backend call (see BACKEND_API.md's
+  // mus/daily-dmg entry), not part of WarEra's own mu.getById payload. Fire-and-forget like
+  // scanMemberBuffs above, for the same reason: shouldn't block the rankings grid from rendering.
+  async function fetchDailyDmg(muId) {
+    try {
+      const data = await browser.runtime.sendMessage({
+        type: "WARERA_OPS_AUTHED_FETCH",
+        path: `/api/ext/mus/${muId}/daily-dmg`,
+        method: "GET",
+      });
+      if (state.muId !== muId) return; // navigated to another mu mid-fetch — drop the stale result
+      state.dailyDmg = data || null;
+    } catch (err) {
+      if (state.muId !== muId) return;
+      state.dailyDmg = null; // not logged in / not whitelisted / network failure — tile just doesn't show
+    } finally {
+      if (state.muId === muId) scheduleInject();
+    }
+  }
+
   async function ensureRankingsFetched(muId) {
     if (state.muId === muId && state.rankings !== undefined) return;
     if (state.fetching) return;
@@ -269,6 +324,7 @@
     state.payload = null;
     state.memberBuff = undefined;
     state.memberDebuff = undefined;
+    state.dailyDmg = undefined;
 
     // WarEra's client-side router swaps the grid's real tiles but leaves our injected ones
     // alone (React doesn't know about them) — clear them now so stale numbers from the
@@ -285,6 +341,7 @@
       state.payload = payload ?? null;
       state.rankings = payload?.rankings ?? null;
       scanMemberBuffs(muId, payload?.members || []); // fire-and-forget; fills the buff/debuff tiles when done
+      fetchDailyDmg(muId); // fire-and-forget; fills the Damage Today tile when done
     } catch (err) {
       console.error("[WarEra Ops] failed to fetch mu data", err);
       state.rankings = null;
@@ -375,6 +432,7 @@
     state.fetching = false;
     state.memberBuff = undefined;
     state.memberDebuff = undefined;
+    state.dailyDmg = undefined;
 
     // WarEra re-renders this grid client-side (route changes, live data refreshes),
     // which can wipe our injected nodes since React doesn't know about them — watch and re-add.
@@ -414,6 +472,7 @@
     state.fetching = false;
     state.memberBuff = undefined;
     state.memberDebuff = undefined;
+    state.dailyDmg = undefined;
   }
 
   window.WarEraOps.registerFeature({ name: "muRankings", activate, deactivate });

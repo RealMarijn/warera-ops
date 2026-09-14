@@ -30,13 +30,13 @@ A browser extension (Firefox and Chrome, Manifest V3) that adds extra stats, a l
 
 ### Profile & inventory
 
-- **Profile pages** — extra ranking tiles: Elite cases opened, Health, Hunger, Damage Today (whitelist-gated). Hover the elite cases tile for a loot rarity breakdown.
+- **Profile pages** — extra ranking tiles: Elite cases opened, Health, Hunger, Damage Today (whitelist-gated). Hover the elite cases tile for a loot rarity breakdown, or the Damage Today tile for the last 7 game days.
 - **Inventory page** — "Export JSON" button next to Craft/Dismantle, for your full items and equipment.
 
 ### Country & MU
 
-- **Country pages** — Region Diff and Country Bounty tiles, plus Tax Revenue tiles (whitelist-gated). Shows a "(proxy of X)" badge if the country is currently a proxy (see [Map](#map)).
-- **MU pages** — Bounty, # players in buff/debuff, and Invested Money tiles.
+- **Country pages** — Region Diff and Country Bounty tiles, plus Tax Revenue and Damage Today tiles (whitelist-gated, hover Damage Today for the last 7 game days). Shows a "(proxy of X)" badge if the country is currently a proxy (see [Map](#map)).
+- **MU pages** — Bounty, # players in buff/debuff, Invested Money, and Damage Today (whitelist-gated, hover for the last 7 game days) tiles.
 - **Country/MU account pages** — total inventory value (money + all items at market price, plus open buy/sell market orders).
 
 ### Battles
@@ -71,7 +71,7 @@ A few features need data that isn't in WarEra's own public API, so they're serve
 - Daily/Weekly/Monthly Tax Revenue tiles on country pages
 - Proxy countries on the map, and the matching "(proxy of X)" badge on country pages
 - The Intel feed notifications
-- The Damage Today tile on profile pages
+- The Damage Today tile on profile, country, and MU pages
 
 Everything else in this extension (most profile/country/MU/battle stats, the damage tracker, country damage, core country colors) works without signing in.
 
@@ -79,7 +79,7 @@ To sign in:
 
 1. Open the popup (click the WarEra Ops icon in your toolbar) and scroll to the bottom.
 2. Click **Login with Discord**. A new tab opens to complete the Discord login.
-3. If your Discord account is on the whitelist, the popup shows "Logged in as &lt;your name&gt;" and the gated rows (Military bases / Bunkers / Resistance / Proxy countries under Map features, Intel feed, and the tax tiles + proxy badge on country pages + Damage Today tile on profile pages) become available.
+3. If your Discord account is on the whitelist, the popup shows "Logged in as &lt;your name&gt;" and the gated rows (Military bases / Bunkers / Resistance / Proxy countries under Map features, Intel feed, the tax tiles + proxy badge on country pages, and the Damage Today tile on profile/country/MU pages) become available.
 4. If it isn't, you'll see "That Discord account isn't on the WarEra Ops whitelist." — reach out to **RealMarijn** in-game or on Discord to request access.
 
 Click **Logout** in the popup at any time to sign out again; that immediately revokes the session on the server. See the [Privacy Policy](https://warera.realmarijn.nl/privacy) for exactly what's stored on each side.

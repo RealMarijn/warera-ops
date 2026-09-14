@@ -67,10 +67,20 @@
       key: "userDailyDmg",
       getStat: () =>
         state.dailyDmg
-          ? { value: state.dailyDmg.damage, tooltip: "Battle damage today (game day 02:00–02:00 UTC)." }
+          ? { value: state.dailyDmg.damage, tooltip: formatDailyDmgTooltip(state.dailyDmg.history) }
           : undefined,
     },
   ];
+
+  // Hover text for the Damage Today tile: a per-game-day breakdown for the last week, same window
+  // the backend's /dailydmg Discord command and this endpoint both cap history at (see
+  // BACKEND_API.md's users/daily-dmg entry). Newest first, matching the order the backend already
+  // returns it in.
+  function formatDailyDmgTooltip(history) {
+    if (!history || history.length === 0) return "Battle damage today (game day 02:00–02:00 UTC).";
+    const lines = history.map((h) => `${h.date}: ${formatNumber(h.damage)}`);
+    return `Battle damage by game day (02:00–02:00 UTC):\n${lines.join("\n")}`;
+  }
 
   // Loot breakdown shown on hover for tiles backed by a `case*` stats block.
   const LOOT_SOURCE = {
@@ -101,7 +111,7 @@
     skills: null,
     fetching: false,
     // undefined = not fetched yet, null = fetched but logged out/not whitelisted/failed,
-    // { date, damage } once loaded — see fetchDailyDmg.
+    // { date, damage, history: [{date, damage}, ...] } once loaded — see fetchDailyDmg.
     dailyDmg: undefined,
   };
 
@@ -382,7 +392,10 @@
         path: `/api/ext/users/${userId}/daily-dmg`,
         method: "GET",
       });
-      state.dailyDmg = data && data.damage > 0 ? { date: data.date, damage: data.damage } : null;
+      state.dailyDmg =
+        data && data.damage > 0
+          ? { date: data.date, damage: data.damage, history: data.history || [] }
+          : null;
     } catch (err) {
       state.dailyDmg = null;
     }
