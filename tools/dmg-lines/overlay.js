@@ -28,8 +28,8 @@
 (() => {
   "use strict";
   if (window.top !== window) return;
-  try { document.documentElement.dataset.wdlPanel = "1.22.0"; } catch (_) {}
-  console.log("[WDL] overlay.js panel v1.22.0 (multi-window) loaded");
+  try { document.documentElement.dataset.wdlPanel = "1.23.1"; } catch (_) {}
+  console.log("[WDL] overlay.js panel v1.23.1 (multi-window) loaded");
 
   const CHANNEL = "warera-dmg-lines";
   const FLAG = (code) => `https://media.warera.io/images/flags/${code}.svg?v=16`;
@@ -222,6 +222,15 @@
       content:""; position:absolute; left:1px; right:1px; top:50%; height:1px;
       background: currentColor; transform: rotate(-38deg);
     }
+    /* Opposite convention from .link above — pinned is the opt-in state, so IT gets the highlight.
+       A background pill rather than a color/glow on the glyph itself — the pin is an emoji, which
+       renders its own built-in colors and mostly ignores the CSS color/text-shadow properties, so
+       those alone barely showed. A filled background is visible regardless of glyph rendering. */
+    .hdr .pin[data-pinned="1"] {
+      opacity: 1; background: rgba(255,204,68,.32); border-radius: 6px;
+      box-shadow: 0 0 0 1px rgba(255,204,68,.75), 0 0 7px rgba(255,204,68,.55);
+    }
+    .hdr .pin[data-pinned="1"]:hover { background: rgba(255,204,68,.44); }
 
     .pick { display:flex; gap:6px; padding:8px 10px 0; }
     .combo { position:relative; flex:1; min-width:0; }
@@ -391,6 +400,9 @@
     // explicit style.height would leave a blank gap below the header/picker/region; collapsing
     // always clears the inline height back to auto (see setUncollapsed) for exactly that reason.
     let customHeight = null;
+    // Pinned = this panel's lines draw on the map regardless of which panel is "active" (see
+    // setPinned below) — independent of, and orthogonal to, active/link state.
+    let pinned = false;
 
     const build = () => {
       host = document.createElement("div");
@@ -407,6 +419,7 @@
         <div class="hdr"><span class="dot"></span><span class="ttl">LIVE Damage tracker</span><span class="sp"></span>
           <button data-act="add" title="New tracker window">+</button>
           <button class="link" data-act="link" data-linked="1" title="Detach from group">⛓</button>
+          <button class="pin" data-act="pin" data-pinned="0" title="Pin: always show this window's lines on the map, even when it's not the active one">📌</button>
           <button class="close" data-act="close" title="Close this tracker window">✕</button></div>
         <div class="pick">
           <div class="combo">
@@ -445,6 +458,7 @@
         clist: panel.querySelector(".clist"),
         clear: panel.querySelector(".clear"),
         linkBtn: panel.querySelector(".link"),
+        pinBtn: panel.querySelector(".pin"),
         closeBtn: panel.querySelector(".close"),
       };
 
@@ -457,6 +471,7 @@
         const nowLinked = els.linkBtn.getAttribute("data-linked") !== "1";
         setLinked(panelId, nowLinked);
       });
+      els.pinBtn.addEventListener("click", () => setPinned(!pinned));
       els.closeBtn.addEventListener("click", () => closePanel(panelId));
       panel.querySelector('[data-act="refresh"]').addEventListener("click", requestBattleList);
       els.clear.addEventListener("click", () => choose(""));
@@ -476,6 +491,14 @@
 
       makeDraggable(panelId, els.hdr);
       makeHeightResizable(panelId, panel, els.hrsz);
+    };
+
+    // Pinning is independent of "active" — several panels can be pinned (plus whichever one is
+    // active) and all draw on the map at once; see map.js's pinnedPanels/visibleBattleIds.
+    const setPinned = (next) => {
+      pinned = next;
+      els.pinBtn.setAttribute("data-pinned", pinned ? "1" : "0");
+      window.postMessage({ __wdl: CHANNEL, kind: "setPanelPinned", panelId, pinned }, location.origin);
     };
 
     // Collapsed by default (header + picker + fighting countries/region only). Uncollapsing
@@ -1163,6 +1186,13 @@
       content:""; position:absolute; left:1px; right:1px; top:50%; height:1px;
       background: currentColor; transform: rotate(-38deg);
     }
+    /* Opposite convention from .link above — pinned is the opt-in state, so IT gets the highlight.
+       Background pill, not a glyph color/glow — see the tracker panel CSS for why. */
+    .h .pin[data-pinned="1"] {
+      opacity: 1; background: rgba(255,204,68,.32); border-radius: 6px;
+      box-shadow: 0 0 0 1px rgba(255,204,68,.75), 0 0 7px rgba(255,204,68,.55);
+    }
+    .h .pin[data-pinned="1"]:hover { background: rgba(255,204,68,.44); }
     .b { padding:8px 10px 10px; flex:1 1 auto; min-height:0; display:flex; flex-direction:column; }
     .fl { width:16px; height:12px; object-fit:cover; border-radius:2px; flex:none; display:inline-block; }
     .combo { position:relative; flex:none; }
@@ -1240,6 +1270,9 @@
     let windowSel = "total";  // "total" | "now" — see map.js windowedDamage()
     let nextUpdateAt = 0;     // countdown target, from the engine's countrySummary messages
     let nowClickedAt = 0;     // Date.now() of the last "Now" click — 0 when not in "now" mode
+    // Pinned = this window's lines draw on the map regardless of which window is "active" — see
+    // the tracker panel's identical setPinned above.
+    let pinned = false;
 
     const build = () => {
       host = document.createElement("div");
@@ -1256,6 +1289,7 @@
           <span class="cd" title="Time until the next refresh"></span>
           <button data-act="add" title="New country damage window">+</button>
           <button class="link" data-act="link" data-linked="1" title="Detach from group">⛓</button>
+          <button class="pin" data-act="pin" data-pinned="0" title="Pin: always show this window's lines on the map, even when it's not the active one">📌</button>
           <button class="close" data-act="close" title="Close this country damage window">✕</button></div>
         <div class="b">
           <div class="etype">
@@ -1288,6 +1322,7 @@
 
       els = {
         cp, h: cp.querySelector(".h"), ttl: cp.querySelector(".ttl"), cd: cp.querySelector(".cd"), linkBtn: cp.querySelector(".link"),
+        pinBtn: cp.querySelector(".pin"),
         closeBtn: cp.querySelector(".close"),
         etypeBtns: cp.querySelectorAll(".etype button"),
         combo: cp.querySelector(".combo"),
@@ -1317,6 +1352,7 @@
         const nowLinked = els.linkBtn.getAttribute("data-linked") !== "1";
         setLinked(panelId, nowLinked);
       });
+      els.pinBtn.addEventListener("click", () => setPinned(!pinned));
       for (const btn of els.etypeBtns) {
         btn.addEventListener("click", () => setEntityType(btn.getAttribute("data-etype")));
       }
@@ -1334,6 +1370,12 @@
       makeDraggable(panelId, els.h);
       makeHeightResizable();
       setUncollapsed(true); // "Show more" is the default view
+    };
+
+    const setPinned = (next) => {
+      pinned = next;
+      els.pinBtn.setAttribute("data-pinned", pinned ? "1" : "0");
+      window.postMessage({ __wdl: CHANNEL, kind: "setCountryPanelPinned", panelId, pinned }, location.origin);
     };
 
     // Bottom-edge handle resizes this window's height only, exactly like the tracker panels'

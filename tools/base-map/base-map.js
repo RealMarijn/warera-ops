@@ -27,8 +27,8 @@
 (() => {
   "use strict";
   if (window.top !== window) return;
-  try { document.documentElement.dataset.wbmEngine = "0.12.0"; } catch (_) {}
-  console.log("[WBM] base-map.js engine v0.12.0 loaded");
+  try { document.documentElement.dataset.wbmEngine = "0.12.1"; } catch (_) {}
+  console.log("[WBM] base-map.js engine v0.12.1 loaded");
 
   const CHANNEL = "warera-base-map";
   const NS = "http://www.w3.org/2000/svg";
@@ -140,9 +140,9 @@
   // upgrade level (the closest thing to an "importance" signal available for a base/bunker) and
   // reveal more of them as you zoom in. Tuned by eye, not reverse-engineered from anything WarEra
   // itself does (its own map has no bases/bunkers view at all).
-  const ZOOM_FEWEST_BADGES = 1.5;
-  const ZOOM_ALL_BADGES = 4.5;
-  const MIN_BADGES_SHOWN = 6;
+  const ZOOM_FEWEST_BADGES = 0.5;
+  const ZOOM_ALL_BADGES = 3;
+  const MIN_BADGES_SHOWN = 8;
   const visibleBadgeCount = (total) => {
     if (!total) return 0;
     const zoom = map.getZoom();

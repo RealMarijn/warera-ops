@@ -5,11 +5,13 @@
 // can spawn several). For EVERY distinct battle currently watched by at least
 // one panel, this engine keeps a live Centrifugo subscription and continuously
 // recomputes that battle's map arcs every tick — even while that battle isn't
-// the "active" one — so that switching which panel is active only needs to
-// swap SVG visibility, never wait on data. Only the currently active panel's
-// battle is actually drawn on the map (showing every watched battle's lines
-// at once would be unreadable); "active" = whichever panel the user last
-// clicked, tracked via `activePanelId`.
+// drawn — so that a panel's lines appearing/disappearing only ever swaps SVG
+// visibility, never waits on data. A panel's battle is drawn on the map when
+// that panel is "active" (whichever one the user last clicked, tracked via
+// `activePanelId`) OR "pinned" (toggled per-panel via its own header button,
+// tracked in `pinnedPanels`) — several pinned panels (plus the active one) can
+// all draw at once; only showing every watched battle regardless would be
+// unreadable, which is why unpinned+inactive panels stay hidden.
 //
 // Runs in the MAIN world because it needs (a) the page's MapLibre Map instance,
 // (b) same-origin tRPC calls with the game's auth cookies, and (c) to open its OWN
@@ -20,7 +22,8 @@
 //   overlay  -> {kind:"registerPanel", panelId}      (a new tracker window was created)
 //   overlay  -> {kind:"unregisterPanel", panelId}     (a tracker window was closed)
 //   overlay  -> {kind:"selectBattle", panelId, battleId}  (pick/clear a battle for one panel)
-//   overlay  -> {kind:"setActivePanel", panelId}      (which panel's lines to draw)
+//   overlay  -> {kind:"setActivePanel", panelId}      (which panel most recently became active)
+//   overlay  -> {kind:"setPanelPinned", panelId, pinned}  (pin/unpin one panel's lines)
 //   overlay  -> {kind:"requestBattleList"}            (populate the picker)
 // Data out:
 //   -> {kind:"summary", panelId, ..., header, history}   per-panel per-country totals + timeline
@@ -37,8 +40,8 @@
 (() => {
   "use strict";
   if (window.top !== window) return;
-  try { document.documentElement.dataset.wdlEngine = "0.43.2"; } catch (_) {}
-  console.log("[WDL] map.js engine v0.43.2 (multi-window) loaded");
+  try { document.documentElement.dataset.wdlEngine = "0.44.0"; } catch (_) {}
+  console.log("[WDL] map.js engine v0.44.0 (multi-window) loaded");
 
   const CHANNEL = "warera-dmg-lines";
   const NS = "http://www.w3.org/2000/svg";
@@ -165,6 +168,13 @@
   // drawCountry()) instead of any tracker panel. See the countryPanels declaration further down for
   // per-window "by country" state.
   let activeCountryPanelId = null;
+  // Panels pinned to "always show on the map" via their own header button, independent of which
+  // panel is currently active — lets several tracker/country windows draw simultaneously instead of
+  // only ever the one last clicked. A panel's lines are drawn whenever it's active OR pinned (or
+  // both); unioned into one visible set at draw time (see draw()/drawCountry()) rather than kept as
+  // a list of panels, since dedup-by-battleId (for pinnedPanels) falls out for free that way.
+  const pinnedPanels = new Set();        // tracker panelIds
+  const pinnedCountryPanels = new Set(); // country/MU panelIds
   // wdlCountryEnabled — independent of `enabled` (wdlEnabled, the tracker windows' own toggle): the
   // "Country damage" feature must keep working (windows visible, lines drawable, polling running)
   // regardless of whether any tracker window is open/enabled, and vice versa. Set via the
@@ -1108,18 +1118,20 @@
   // "Country damage" window (one 90s timer, not one per window) since it's not country-specific —
   // it's just "what battles currently exist". Everything else (selection, poll results, the
   // Total/Now display preference) is tracked PER WINDOW in `countryPanels`, so several windows can
-  // watch different countries at once; only whichever one is "active" (activeCountryPanelId, see
-  // above) actually draws lines on the map — same mutual exclusivity as the tracker panels.
+  // watch different countries at once; every window that's "active" OR "pinned" (see
+  // pinnedCountryPanels above) draws lines on the map — see drawCountry()'s visibleCountryPanelIds().
   const COUNTRY_COLOR = "#ffcc44";
   const COUNTRY_FAST_MS = 10000;
   const COUNTRY_FULL_MS = 30000;
   const COUNTRY_INDEX_MS = 90000;
   const RANK_CONCURRENCY = 6;    // cap simultaneous ranking fetches during a scan
   let gCountryArcs, gCountryNodes;
-  const countryArcEls = new Map();      // battleId -> { path, grad, s0, s1 } — pooled, reused for
-                                         // whichever window is currently active (drawCountry() below
-                                         // rebuilds this from that window's own targets every call)
-  let countryNode = null;               // { halo, core } origin marker at the active window's country
+  // Both keyed by panelId (outer), so several windows can each draw their own arcs/origin marker at
+  // once — battleId-keyed underneath countryArcEls since one window's own arcs are still one per
+  // target battle. Namespaced per panel (not just per battle) because two different pinned/active
+  // windows can both have a target in the SAME battle, each needing its own gradient/origin.
+  const countryArcEls = new Map();      // panelId -> Map<battleId, { path, grad, s0, sMidA, sMidB, s1 }>
+  const countryNodes = new Map();       // panelId -> { halo, core } origin marker
   const PULSE_MS = 5000;                // how long a line pulses after its battle's damage changes
   const activeBattleIndex = new Map();  // battleId -> { region, att, def } — SHARED, see above
   let countryIndexTimer = null;
@@ -1921,6 +1933,7 @@
   const unregisterCountryPanel = (panelId) => {
     stopCountryTimers(panelId);
     countryPanels.delete(panelId);
+    pinnedCountryPanels.delete(panelId);
     stopCountryIndexTimerIfIdle();
     // Overlay always reassigns activeCountryPanelId (to a survivor or a tracker panel) before/after
     // this when the closed one was active, so this is just a defensive fallback against dangling.
@@ -2237,10 +2250,13 @@
     applyWarPriorityMode();
   };
 
-  const makeCountryArc = (battleId) => {
+  const makeCountryArc = (panelId, battleId) => {
     const grad = document.createElementNS(NS, "linearGradient");
     grad.setAttribute("gradientUnits", "userSpaceOnUse");
-    grad.id = "wdlcg-" + battleId;
+    // Namespaced by panelId too, not just battleId — two different windows can both target the same
+    // battle at once now, and each needs its own gradient id (a shared one would just have the
+    // second window's fill silently win over the first's).
+    grad.id = "wdlcg-" + panelId + "-" + battleId;
     // 4 stops instead of 2: a hard attacker(red)->defender(blue) color switch positioned at that
     // battle's damage ratio (see drawCountry), while opacity still fades smoothly from faint at the
     // source to solid at the region across the whole line — same fade as before, now split by color.
@@ -2257,21 +2273,30 @@
     return { path, grad, s0, sMidA, sMidB, s1 };
   };
 
-  const drawCountry = () => {
-    if (!gCountryArcs) return;
-    const p = activeCountryPanelId ? countryPanels.get(activeCountryPanelId) : null;
-    const sel = p ? p.sel : null;
-    // A MU has no map position of its own — anchor at its home country's position instead (see
-    // sendMuList/muMeta above).
-    const originId = sel && p.entityType === "mu" ? (muMeta[sel] && muMeta[sel].countryId) : sel;
-    const origin = originId && countryPos[originId];
-    if (!countryEnabled || !origin) {
-      gCountryArcs.style.display = "none";
-      if (gCountryNodes) gCountryNodes.style.display = "none";
-      return;
+  // Windows whose lines should draw right now: the active one (if any) plus every pinned one,
+  // deduped by panelId (a window can be both at once).
+  const visibleCountryPanelIds = () => {
+    const ids = new Set();
+    if (activeCountryPanelId) ids.add(activeCountryPanelId);
+    for (const panelId of pinnedCountryPanels) ids.add(panelId);
+    return ids;
+  };
+
+  const teardownCountryPanelDraw = (panelId) => {
+    const arcEls = countryArcEls.get(panelId);
+    if (arcEls) {
+      for (const e of arcEls.values()) { e.path.remove(); e.grad.remove(); }
+      countryArcEls.delete(panelId);
     }
-    gCountryArcs.style.display = "";
-    gCountryNodes.style.display = "";
+    const node = countryNodes.get(panelId);
+    if (node) { node.halo.remove(); node.core.remove(); countryNodes.delete(panelId); }
+  };
+
+  // Draws one window's arcs + origin marker — everything drawCountry() used to do for "the" active
+  // window, now scoped to a single panelId so it can run once per visible (active-or-pinned) window.
+  const drawOneCountryPanel = (panelId, p, origin) => {
+    let arcEls = countryArcEls.get(panelId);
+    if (!arcEls) { arcEls = new Map(); countryArcEls.set(panelId, arcEls); }
     const op = map.project(origin);
     const originOcc = isOccludedOnGlobe(origin);
     const entries = [...p.targets.entries()];
@@ -2281,8 +2306,8 @@
       const rp = regionPos[t.region];
       if (!rp) continue;
       live.add(battleId);
-      let e = countryArcEls.get(battleId);
-      if (!e) { e = makeCountryArc(battleId); countryArcEls.set(battleId, e); }
+      let e = arcEls.get(battleId);
+      if (!e) { e = makeCountryArc(panelId, battleId); arcEls.set(battleId, e); }
       const tp = map.project(rp);
       const wMax = 4 + (t.damage / maxD) * 30;
       e.path.setAttribute("d", isGlobeMode() ? ribbonPathGlobe(origin, rp, wMax) : ribbonPath(op, tp, wMax));
@@ -2299,22 +2324,51 @@
       e.path.style.display = (originOcc || isOccludedOnGlobe(rp)) ? "none" : "";
       e.path.classList.toggle("wdl-cpulse", (p.pulseUntil.get(battleId) || 0) > Date.now());
     }
-    for (const [battleId, e] of countryArcEls) {
-      if (!live.has(battleId)) { e.path.remove(); e.grad.remove(); countryArcEls.delete(battleId); }
+    for (const [battleId, e] of arcEls) {
+      if (!live.has(battleId)) { e.path.remove(); e.grad.remove(); arcEls.delete(battleId); }
     }
-    // origin node at the active window's country
-    if (!countryNode) {
+    // origin node at this window's country
+    let node = countryNodes.get(panelId);
+    if (!node) {
       const halo = document.createElementNS(NS, "circle"); halo.setAttribute("stroke", "none");
       halo.setAttribute("fill", COUNTRY_COLOR); halo.setAttribute("fill-opacity", "0.22");
       const core = document.createElementNS(NS, "circle"); core.setAttribute("stroke", "#fff");
       core.setAttribute("stroke-width", "1.25"); core.setAttribute("fill", COUNTRY_COLOR);
       gCountryNodes.append(halo, core);
-      countryNode = { halo, core };
+      node = { halo, core };
+      countryNodes.set(panelId, node);
     }
     const showNode = !originOcc;
-    for (const c of [countryNode.halo, countryNode.core]) c.style.display = showNode ? "" : "none";
-    countryNode.core.setAttribute("cx", op.x); countryNode.core.setAttribute("cy", op.y); countryNode.core.setAttribute("r", "6");
-    countryNode.halo.setAttribute("cx", op.x); countryNode.halo.setAttribute("cy", op.y); countryNode.halo.setAttribute("r", "15");
+    for (const c of [node.halo, node.core]) c.style.display = showNode ? "" : "none";
+    node.core.setAttribute("cx", op.x); node.core.setAttribute("cy", op.y); node.core.setAttribute("r", "6");
+    node.halo.setAttribute("cx", op.x); node.halo.setAttribute("cy", op.y); node.halo.setAttribute("r", "15");
+  };
+
+  const drawCountry = () => {
+    if (!gCountryArcs) return;
+    const visible = visibleCountryPanelIds();
+    for (const panelId of new Set([...countryArcEls.keys(), ...countryNodes.keys()])) {
+      if (!visible.has(panelId)) teardownCountryPanelDraw(panelId);
+    }
+    if (!countryEnabled || visible.size === 0) {
+      gCountryArcs.style.display = "none";
+      if (gCountryNodes) gCountryNodes.style.display = "none";
+      return;
+    }
+    let anyDrawn = false;
+    for (const panelId of visible) {
+      const p = countryPanels.get(panelId);
+      const sel = p ? p.sel : null;
+      // A MU has no map position of its own — anchor at its home country's position instead (see
+      // sendMuList/muMeta above).
+      const originId = sel && p.entityType === "mu" ? (muMeta[sel] && muMeta[sel].countryId) : sel;
+      const origin = originId && countryPos[originId];
+      if (!p || !origin) { teardownCountryPanelDraw(panelId); continue; }
+      anyDrawn = true;
+      drawOneCountryPanel(panelId, p, origin);
+    }
+    gCountryArcs.style.display = anyDrawn ? "" : "none";
+    gCountryNodes.style.display = anyDrawn ? "" : "none";
   };
 
   const draw = (doPost) => {
@@ -2330,6 +2384,14 @@
     }
 
     const activeBattleId = activePanelId ? (panelBattle.get(activePanelId) || null) : null;
+    // Every battle watched by a PINNED panel draws too, alongside whichever one is active — a Set
+    // rather than a list of panelIds, so two pinned panels (or a pinned + the active one) watching
+    // the same battle collapse into one draw check for free.
+    const pinnedBattleIds = new Set();
+    for (const panelId of pinnedPanels) {
+      const battleId = panelBattle.get(panelId);
+      if (battleId) pinnedBattleIds.add(battleId);
+    }
     const now = Date.now();
     const snapshots = new Map(); // battleId -> snapshot, reused for panel summaries below
 
@@ -2338,7 +2400,7 @@
       snapshots.set(battleId, snap);
       const bd = battleDraw.get(battleId);
       if (bd) {
-        const show = enabled && snap.active && battleId === activeBattleId && !snap.targetOccluded;
+        const show = enabled && snap.active && (battleId === activeBattleId || pinnedBattleIds.has(battleId)) && !snap.targetOccluded;
         bd.gArcs.style.display = show ? "" : "none";
         bd.gNodes.style.display = show ? "" : "none";
       }
@@ -2488,7 +2550,14 @@
   // when the closed one was active, so activePanelId is never left dangling here.
   const unregisterPanel = (panelId) => {
     panelBattle.delete(panelId);
+    pinnedPanels.delete(panelId);
     reconcileSubscriptions(); // that battle may now have zero watchers
+    draw(true);
+  };
+
+  const setPanelPinned = (panelId, pinned) => {
+    registerPanel(panelId);
+    if (pinned) pinnedPanels.add(panelId); else pinnedPanels.delete(panelId);
     draw(true);
   };
 
@@ -2513,6 +2582,11 @@
   const setActiveCountryPanel = (panelId) => {
     activePanelId = null;
     activeCountryPanelId = panelId;
+    draw(true);
+  };
+
+  const setCountryPanelPinned = (panelId, pinned) => {
+    if (pinned) pinnedCountryPanels.add(panelId); else pinnedCountryPanels.delete(panelId);
     draw(true);
   };
 
@@ -2576,6 +2650,8 @@
     else if (d.kind === "selectBattle") selectBattle(d.panelId, d.battleId || null);
     else if (d.kind === "setActivePanel") setActivePanel(d.panelId);
     else if (d.kind === "setCountryActive") setActiveCountryPanel(d.panelId);
+    else if (d.kind === "setPanelPinned") setPanelPinned(d.panelId, !!d.pinned);
+    else if (d.kind === "setCountryPanelPinned") setCountryPanelPinned(d.panelId, !!d.pinned);
     else if (d.kind === "requestBattleList") buildBattleList();
     else if (d.kind === "requestCountryList") sendCountryList();
     else if (d.kind === "requestMuList") ensureMuList();
