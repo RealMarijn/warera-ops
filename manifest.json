@@ -25,7 +25,8 @@
       "32": "icons/icon32.png",
       "48": "icons/icon48.png",
       "128": "icons/icon128.png"
-    }
+    },
+    "default_popup": "menu.html"
   },
   "permissions": ["storage"],
   "host_permissions": [
@@ -36,9 +37,6 @@
     "https://api6.warera.io/*",
     "https://warera.realmarijn.nl/*"
   ],
-  "action": {
-    "default_popup": "menu.html"
-  },
   "background": {
     "service_worker": "background.js",
     "scripts": ["background.js"]
@@ -46,7 +44,7 @@
   "content_scripts": [
     {
       "matches": ["https://app.warera.io/*"],
-      "js": ["browser-polyfill.js", "common.js", "rankings.js", "country-rankings.js", "mu-rankings.js", "inventory-export.js", "battle-money-totals.js", "account-inventory-value.js", "battle-contracts.js", "battle-bonus.js", "intel-feed.js"],
+      "js": ["browser-polyfill.js", "common.js", "rankings.js", "country-rankings.js", "mu-rankings.js", "inventory-export.js", "battle-money-totals.js", "account-inventory-value.js", "battle-contracts.js", "battle-bonus.js", "intel-feed.js", "hud-regen.js", "cheap-loot.js"],
       "run_at": "document_idle"
     },
     {
@@ -64,7 +62,7 @@
   ],
   "web_accessible_resources": [
     {
-      "resources": ["assets/images/*"],
+      "resources": ["assets/images/*", "assets/images/equipment/*"],
       "matches": ["<all_urls>"]
     }
   ]

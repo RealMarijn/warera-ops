@@ -352,6 +352,18 @@
     }
   }
 
+  // A real stat tile is an `<a>` with exactly two children — the label+value content div, and the
+  // rank badge. Clicking a tile opens WarEra's own ranking-detail popup (rank history chart +
+  // "Compare with" + a list of quick links to OTHER ranking categories) — those quick links reuse
+  // the exact same href prefix, but each wraps a single <button> instead, with no badge sibling.
+  // Without this check, tryInject would mistake that popup's own link list for the real tile grid
+  // whenever it's open, and spam a "View ranking" clone into it per category — buildTile's
+  // hardcoded content-div lookup grabs the wrong nested elements on a <button>-shaped link and
+  // silently fails to relabel the clone, so it stays stuck reading "View ranking".
+  function looksLikeRealTile(el) {
+    return el.children.length === 2 && el.children[0].tagName !== "BUTTON";
+  }
+
   function tryInject() {
     if (!active || !window.WarEraOps.isEnabled()) return;
 
@@ -366,7 +378,7 @@
 
     const originalTiles = Array.from(
       document.querySelectorAll(`a[href^="${RANK_HREF_PREFIX}"]`)
-    ).filter((el) => !el.hasAttribute(MARKER_ATTR));
+    ).filter((el) => !el.hasAttribute(MARKER_ATTR) && looksLikeRealTile(el));
     if (originalTiles.length === 0) return;
 
     const grid = originalTiles[0].parentElement;

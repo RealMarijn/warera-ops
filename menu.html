@@ -257,6 +257,17 @@
         </label>
       </div>
 
+      <div class="row">
+        <span class="label">
+          <span>Spendable HP/Hunger</span>
+          <small>While debuffed, show how much health/hunger you can safely spend and still regen to full before it ends.</small>
+        </span>
+        <label class="switch">
+          <input type="checkbox" id="toggle-spendable-regen" checked />
+          <span class="slider"></span>
+        </label>
+      </div>
+
       <div class="group">
         <button type="button" class="group-hdr" id="map-features-btn"
                 aria-expanded="false" aria-controls="map-submenu">
@@ -396,6 +407,17 @@
               </span>
               <label class="switch">
                 <input type="checkbox" id="toggle-battle-bonus" />
+                <span class="slider"></span>
+              </label>
+            </div>
+
+            <div class="row">
+              <span class="label">
+                <span>Cheap Loot Finder</span>
+                <small>A floating panel with two tabs: Cheap Loot lists active battles where the least damage is currently needed to beat rank 4 of that round's damage ranking (reward is by rank), and My Battles shows what item you're on track to get in battles you've fought in. Scans up to 40 active battles per refresh (a button lets you scan all of them).</small>
+              </span>
+              <label class="switch">
+                <input type="checkbox" id="toggle-cheap-loot" />
                 <span class="slider"></span>
               </label>
             </div>

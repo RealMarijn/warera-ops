@@ -1,0 +1,261 @@
+// Feature: while the top-HUD "debuff" pill (the post-pill cooldown before you can pill again) is
+// showing, draws a thin red line directly on the Health and Hunger bars at the "safe floor" level —
+// the lowest the stat can drop to and still regen back to full before the debuff ends — with the
+// spendable amount ("↓N") labelled in red just to its left. Red for both, since this is specifically
+// about what's safe to burn *during* the debuff (red state), not the buff (green) state. Useful if
+// you plan to keep fighting in cheap gear during the cooldown rather than sit out waiting to regen.
+// Energy is deliberately excluded — only Health and Hunger regen this way.
+//
+// How the regen math works (per WarEra's own HUD, confirmed by the striped "pending regen" overlay
+// on the health/hunger bars): each stat regens 10% of its max, added in one lump at the top of every
+// full hour (not continuously) — ASSUMED here to be wall-clock top-of-the-UTC-hour, matching how
+// every other hourly mechanic in this project (game day/week boundaries, the backend's own hourly
+// fetcher sweep) is anchored to fixed UTC-hour marks. If that assumption is wrong for this specific
+// regen tick, the numbers here would be off — flip the popup toggle off if so.
+//
+// No WarEra API call involved at all — everything is read straight off the HUD's own rendered text/
+// icons, the same tile-content-matching approach used throughout this project (see
+// account-inventory-value.js). Bars are found by their icon, not their label text or regen-stripe
+// presence (Hunger's own stripe is often absent simply because its small max keeps it topped off) —
+// matching rankings.js's own FULL_ICONS.userHealth/userHunger glyph paths, explicitly NOT the
+// lightning-bolt Energy icon.
+(function () {
+  const LINE_ATTR = "data-warera-ops-regen-line";
+  const FEATURE_KEY = "spendableRegenEnabled";
+  const REGEN_RATE = 0.10; // 10% of max per full-hour tick
+  const MS_PER_HOUR = 3600 * 1000;
+
+  // rankings.js's FULL_ICONS.userHealth / userHunger glyphs. Deliberately not matching the
+  // lightning-bolt Energy icon — Energy doesn't regen this way, so it's never included.
+  const HEALTH_ICON_PREFIX = "M12,21.35L10.55,20.03";
+  const HUNGER_ICON_PREFIX = "M11,9H9V2H7V9H5V2H3V9C3,11.12";
+
+  // mu-rankings.js's inBuff/inDebuff glyphs — the exact same pill-crossed-out icon WarEra uses for
+  // this HUD's own debuff pill (confirmed: identical `d` data). Only the debuff one is ever acted
+  // on here — a buff (green) pill just never matches INDEBUFF_PATH_PREFIX, so nothing renders.
+  const INBUFF_PATH_PREFIX = "M4.22,11.29L11.29,4.22";
+  const INDEBUFF_PATH_PREFIX = "M22.11 21.46L2.39 1.73";
+
+  function fmtAmt(n) {
+    return n.toFixed(1).replace(/\.0$/, "");
+  }
+
+  // "3h10m19s" / "45m2s" / "19s" -> ms. Returns null for anything that isn't this exact shape (so a
+  // random pill that happens to carry the same debuff glyph for some other reason is ignored rather
+  // than misread).
+  function parseCountdownMs(text) {
+    const m = (text || "").trim().match(/^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$/);
+    if (!m || (!m[1] && !m[2] && !m[3])) return null;
+    const h = parseInt(m[1] || "0", 10), mi = parseInt(m[2] || "0", 10), s = parseInt(m[3] || "0", 10);
+    return ((h * 60 + mi) * 60 + s) * 1000;
+  }
+
+  function findDebuffPill() {
+    for (const path of document.querySelectorAll("svg path")) {
+      const d = path.getAttribute("d") || "";
+      if (!d.startsWith(INDEBUFF_PATH_PREFIX)) continue;
+      const pill = path.closest('[aria-haspopup="dialog"]');
+      if (!pill) continue;
+      const ms = parseCountdownMs(pill.textContent);
+      if (ms == null) continue;
+      return { pill, ms };
+    }
+    return null;
+  }
+
+  // Scoped to one bar's own wrapper (not the whole document) so this can't accidentally read a
+  // sibling bar's numbers — each bar is its own separate aria-haspopup wrapper in the HUD.
+  function readCurrentMax(wrapper) {
+    for (const span of wrapper.querySelectorAll("span")) {
+      const text = (span.textContent || "").trim();
+      const m = text.match(/^([\d.]+)\s*\/\s*([\d.,]+)$/);
+      if (!m) continue;
+      const current = parseFloat(m[1]);
+      const max = parseFloat(m[2].replace(/,/g, ""));
+      if (Number.isFinite(current) && Number.isFinite(max) && max > 0) {
+        // The matched span's own parent is the label row — icon + this value span + (if a regen
+        // is pending) the native "▲17" badge, all as direct siblings. labelRow's great-grandparent
+        // is the "card" div that also holds the bar track (fill + stripe) as its OTHER child — see
+        // renderFloorLine, which overlays the marker line there alongside it.
+        const labelRow = span.parentElement;
+        const card = labelRow.parentElement && labelRow.parentElement.parentElement &&
+          labelRow.parentElement.parentElement.parentElement;
+        return { current, max, labelRow, card };
+      }
+    }
+    return null;
+  }
+
+  // Health + Hunger bars specifically, matched by their own icon glyph — never Energy, regardless
+  // of whether Energy also happens to show a regen-preview stripe.
+  function findTrackedBars() {
+    const out = [];
+    const seen = new Set();
+    for (const path of document.querySelectorAll("svg path")) {
+      const d = path.getAttribute("d") || "";
+      if (!d.startsWith(HEALTH_ICON_PREFIX) && !d.startsWith(HUNGER_ICON_PREFIX)) continue;
+      const wrapper = path.closest('[aria-haspopup="dialog"]');
+      if (!wrapper || seen.has(wrapper)) continue;
+      seen.add(wrapper);
+      const cm = readCurrentMax(wrapper);
+      if (!cm || !cm.labelRow) continue;
+      out.push(cm);
+    }
+    return out;
+  }
+
+  // ms from *now* until the next wall-clock UTC hour boundary — see the file-top comment for why
+  // this is the assumed tick schedule.
+  function msUntilNextHourTick(now) {
+    const d = new Date(now);
+    d.setUTCMinutes(0, 0, 0);
+    d.setUTCHours(d.getUTCHours() + 1);
+    return d.getTime() - now;
+  }
+
+  // How many regen ticks land at-or-before *deadline*, counting from *now*.
+  function ticksBeforeDeadline(now, deadline) {
+    const firstTickAt = now + msUntilNextHourTick(now);
+    if (firstTickAt > deadline) return 0;
+    return 1 + Math.floor((deadline - firstTickAt) / MS_PER_HOUR);
+  }
+
+  // The stable "safe floor" level for this bar — independent of its *current* value, so it doesn't
+  // jitter as current changes in battle, only when ticks changes (i.e. at an hour boundary). It's
+  // the lowest level *ticks* worth of regen can still fully recover from by the deadline.
+  function computeFloor(bar, ticks) {
+    return Math.min(bar.max, Math.max(0, bar.max - ticks * bar.max * REGEN_RATE));
+  }
+
+  // How much of *current* sits above the floor — i.e. how much can be spent immediately without
+  // it mattering, since regen (a flat amount per tick, independent of current value) will still
+  // land back on `max` exactly by the deadline. Naturally capped at `current` itself (can never
+  // imply spending more than the player actually has).
+  function computeSpendable(bar, floorValue) {
+    return Math.max(0, bar.current - floorValue);
+  }
+
+  function removeLabel() {
+    document.querySelectorAll(`[${LINE_ATTR}]`).forEach((el) => el.remove());
+  }
+
+  // Red halo helper so the red line/text stay readable regardless of what's behind them — the
+  // Hunger bar's own fill is brown, which is close enough to red in both hue and luminance that
+  // plain red-on-brown is genuinely hard to read, so both the line and the number get a dark
+  // outline/glow baked in rather than relying on red alone for contrast.
+  const RED = "#ff3b30";
+  const RED_HALO = "0 0 2px #000, 0 0 4px #000, 1px 1px 1px #000, -1px -1px 1px #000";
+
+  // A thin red line overlaid on the bar track at the floor level, with the spendable amount
+  // labelled in red just to its left — so the player can watch the bar during a fight instead of
+  // re-reading a number somewhere else on the HUD. Added as a third child of `card` (a sibling of
+  // the track and of the label row's own overlay wrapper), the same "position:absolute; inset:0"
+  // overlay idiom WarEra's own label row already uses on that element — reused rather than
+  // touching the track's own inline style, which React fully re-writes on every render anyway.
+  function renderFloorMarker(bar, ticks, floorValue, amount) {
+    if (!bar.card) return;
+    const pct = Math.max(0, Math.min(100, (floorValue / bar.max) * 100));
+
+    const overlay = document.createElement("div");
+    overlay.setAttribute(LINE_ATTR, "1");
+    Object.assign(overlay.style, { position: "absolute", inset: "0", pointerEvents: "none" });
+    overlay.title =
+      "Safe to spend right now and still regen to full before your debuff ends " +
+      `(${ticks} regen tick${ticks === 1 ? "" : "s"} left in this window). ` +
+      "Assumes regen lands on the next full hour, then hourly after — turn this off in the " +
+      "WarEra Ops popup (Spendable HP/Hunger) if that doesn't match what you see.";
+
+    const line = document.createElement("div");
+    Object.assign(line.style, {
+      position: "absolute", top: "0", bottom: "0", left: pct + "%",
+      width: "2px", background: RED, boxShadow: "0 0 0 1px #000, " + RED_HALO,
+    });
+
+    const label = document.createElement("div");
+    label.textContent = "↓" + fmtAmt(amount);
+    Object.assign(label.style, {
+      position: "absolute", top: "50%", left: pct + "%",
+      transform: "translate(calc(-100% - 4px), -50%)",
+      color: RED, textShadow: RED_HALO, fontWeight: "700", fontSize: "11px", whiteSpace: "nowrap",
+    });
+
+    overlay.appendChild(line);
+    overlay.appendChild(label);
+    bar.card.appendChild(overlay);
+  }
+
+  function sync() {
+    if (!active || !window.WarEraOps.isEnabled() || !featureEnabled) { removeLabel(); return; }
+    const debuff = findDebuffPill();
+    if (!debuff) { removeLabel(); return; } // not debuffed (buffed, or neither) — nothing to show
+    const bars = findTrackedBars();
+    if (bars.length === 0) { removeLabel(); return; }
+
+    const now = Date.now();
+    const ticks = ticksBeforeDeadline(now, now + debuff.ms);
+
+    removeLabel();
+    for (const bar of bars) {
+      const floorValue = computeFloor(bar, ticks);
+      const amount = computeSpendable(bar, floorValue);
+      renderFloorMarker(bar, ticks, floorValue, amount);
+    }
+  }
+
+  let active = false;
+  let observer = null;
+  let pollTimer = null;
+  let scheduled = false;
+  let featureEnabled = true; // popup key "spendableRegenEnabled" (default on)
+  let storageListener = null;
+
+  function scheduleSync() {
+    if (!active || scheduled) return;
+    scheduled = true;
+    // setTimeout rather than requestAnimationFrame — see account-inventory-value.js's identical
+    // comment: rAF is throttled in a background tab, which would leave this stuck stale there.
+    setTimeout(() => {
+      scheduled = false;
+      sync();
+    }, 0);
+  }
+
+  function activate() {
+    active = true;
+
+    storageListener = (changes, area) => {
+      if (area !== "local" || !(FEATURE_KEY in changes)) return;
+      featureEnabled = changes[FEATURE_KEY].newValue !== false;
+      scheduleSync();
+    };
+    browser.storage.onChanged.addListener(storageListener);
+    browser.storage.local.get(FEATURE_KEY).then((v) => {
+      featureEnabled = v[FEATURE_KEY] !== false; // default on
+      scheduleSync();
+    });
+
+    // The HUD re-renders client-side constantly (the countdown text alone changes every second),
+    // which both wipes our injected label (React doesn't know about it) and is exactly the signal
+    // we want to resync on.
+    observer = new MutationObserver(scheduleSync);
+    observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+
+    // Fallback in case a quiet second somehow produces no observable mutation.
+    pollTimer = setInterval(scheduleSync, 5000);
+
+    scheduleSync();
+  }
+
+  function deactivate() {
+    active = false;
+    if (storageListener) {
+      browser.storage.onChanged.removeListener(storageListener);
+      storageListener = null;
+    }
+    if (observer) { observer.disconnect(); observer = null; }
+    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+    removeLabel();
+  }
+
+  window.WarEraOps.registerFeature({ name: "hudRegen", activate, deactivate });
+})();

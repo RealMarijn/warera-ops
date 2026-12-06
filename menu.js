@@ -12,10 +12,13 @@
 //   inventoryExportEnabled       -> the "Export JSON" button on the inventory page (inventory-export.js)
 //   accountInventoryValueEnabled -> total inventory value on country/MU account pages (account-inventory-value.js)
 //   intelFeedEnabled      -> third-party intel feed notifications (intel-feed.js), whitelist-gated
+//   spendableRegenEnabled -> HP/Hunger "safe to spend before debuff ends" HUD label (hud-regen.js)
+//   cheapLootEnabled      -> floating "cheap loot right now" + "my battles" panel (cheap-loot.js)
 const toggles = [
   { el: document.getElementById("toggle-stats"), key: "warera-ops-enabled", defaultOn: true },
   { el: document.getElementById("toggle-dmg"), key: "wdlEnabled", defaultOn: true },
   { el: document.getElementById("toggle-country-dmg"), key: "wdlCountryEnabled", defaultOn: true },
+  { el: document.getElementById("toggle-spendable-regen"), key: "spendableRegenEnabled", defaultOn: true },
   // Off by default — a bigger visual change to the map than the others, opt-in.
   { el: document.getElementById("toggle-core-colors"), key: "coreColorsEnabled", defaultOn: false },
   // Off by default, same reasoning — also mutually exclusive with coreColorsEnabled above (see
@@ -31,6 +34,8 @@ const toggles = [
   // Battle-view stat features (watched by their own feature scripts, e.g. battle-contracts.js).
   { el: document.getElementById("toggle-open-contracts"), key: "openContractsEnabled", defaultOn: true },
   { el: document.getElementById("toggle-battle-bonus"), key: "battleBonusEnabled", defaultOn: true },
+  // Off by default — scans up to 40 active battles' worth of extra requests per refresh, opt-in.
+  { el: document.getElementById("toggle-cheap-loot"), key: "cheapLootEnabled", defaultOn: false },
   // Inventory/account page features (watched by their own feature scripts).
   { el: document.getElementById("toggle-inventory-export"), key: "inventoryExportEnabled", defaultOn: true },
   { el: document.getElementById("toggle-account-value"), key: "accountInventoryValueEnabled", defaultOn: true },
@@ -147,7 +152,7 @@ for (const el of mapFeatureEls) el.addEventListener("change", updateMapCount);
 // ── "Battle features" collapsible group ───────────────────────────────────
 // Same accordion pattern as the map group, for stat features injected into the
 // battle view (currently just Open contracts).
-const battleFeatureKeys = ["openContractsEnabled", "battleBonusEnabled"];
+const battleFeatureKeys = ["openContractsEnabled", "battleBonusEnabled", "cheapLootEnabled"];
 const battleFeatureEls = battleFeatureKeys
   .map((key) => toggles.find((t) => t.key === key)?.el)
   .filter(Boolean);

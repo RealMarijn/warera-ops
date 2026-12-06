@@ -112,30 +112,50 @@
     return candidates.filter((el) => !candidates.some((other) => other !== el && el.contains(other)));
   }
 
+  // Each money/item entry is icon-first, value-second: an icon wrapper (svg or img) followed by
+  // the formatted quantity/money text. That value used to always sit in a
+  // `div[style*="display: inline-block"]` wrapper — WarEra swapped that for plain nested <span>s
+  // with no distinguishing inline style, without touching anything else about the surrounding
+  // markup. Checking for either shape (direct child with no icon in it, as a fallback) keeps this
+  // working across both versions instead of breaking again next time the formatting component
+  // changes its wrapper.
+  // SVG-namespace tag names keep their source casing ("svg", "path", ...) rather than being
+  // uppercased the way HTML tagNames are, so comparing against "SVG" never matches — checking the
+  // namespace directly catches every SVG-namespace element (svg, path, g, ...) regardless of case,
+  // and also catches an svg/path being checked as a standalone candidate rather than nested inside
+  // some other wrapper.
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  function isIconish(el) {
+    if (el.namespaceURI === SVG_NS) return true;
+    if (el.tagName === "IMG") return true;
+    return !!el.querySelector("svg") || !!el.querySelector("img");
+  }
+
+  function findValueElement(entry) {
+    const legacy = entry.querySelector('div[style*="display: inline-block"]');
+    if (legacy) return legacy;
+    return Array.from(entry.children).find((el) => !isIconish(el)) || null;
+  }
+
   function findMoneyEntry(cardBody) {
     const candidates = Array.from(cardBody.querySelectorAll("*")).filter((el) => {
       if (el.hasAttribute(MARKER_ATTR)) return false; // skip our own injected entry
       if (el.querySelector("img[alt]")) return false; // item entries have an item image
       const path = el.querySelector("svg path");
-      return (
-        path &&
-        isMoneyPath(path.getAttribute("d")) &&
-        !!el.querySelector('div[style*="display: inline-block"]')
-      );
+      return path && isMoneyPath(path.getAttribute("d")) && !!findValueElement(el);
     });
     return innermost(candidates)[0];
   }
 
   function findItemEntries(cardBody) {
     const candidates = Array.from(cardBody.querySelectorAll("*")).filter(
-      (el) => el.querySelector("img[alt]") && el.querySelector('div[style*="display: inline-block"]')
+      (el) => el.querySelector("img[alt]") && findValueElement(el)
     );
     return innermost(candidates);
   }
 
   function readQuantity(entry) {
-    const el = entry.querySelector('div[style*="display: inline-block"]');
-    return parseFormattedNumber(el?.textContent);
+    return parseFormattedNumber(findValueElement(entry)?.textContent);
   }
 
   // Finds the money figure attached to a "Total:" header row (used for the Buy orders header,
@@ -200,10 +220,7 @@
     const marketCardBody = findMarketCardBody();
     if (!marketCardBody) return [];
     const candidates = Array.from(marketCardBody.querySelectorAll("*")).filter(
-      (el) =>
-        el.querySelector("img[alt]") &&
-        el.querySelector('div[style*="display: inline-block"]') &&
-        el.textContent.includes("sells")
+      (el) => el.querySelector("img[alt]") && findValueElement(el) && el.textContent.includes("sells")
     );
     return innermost(candidates);
   }
@@ -270,7 +287,7 @@
         </svg>
       `;
     }
-    const valueContainer = entry.querySelector('div[style*="display: inline-block"]');
+    const valueContainer = findValueElement(entry);
     if (valueContainer) valueContainer.textContent = text;
   }
 

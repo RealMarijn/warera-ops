@@ -2622,6 +2622,287 @@
     );
   };
 
+  // ---- Cheap Loot Finder (see extension/cheap-loot.js) -------------------
+  // Reward mechanic (confirmed against real captures): each active round keeps a per-side damage
+  // ranking (battleRanking.getRanking({roundId, side, type:"user", dataType:"damage"})) — rank 1
+  // gets the best lootItem (rare vehicles like "jet"/"tank"), descending through tier-6/5/4
+  // equipment as rank drops, down to itemCount (confirmed: battleRanking.getUserRankingPosition's
+  // own "total" field exactly matches that same ranking's itemCount). So the real "how much damage
+  // do I need for decent loot, right now" signal is the damage VALUE at a given rank in that live
+  // ranking — NOT any total-damage/total-items ratio (tried that first; it came out suspiciously
+  // constant per battle and two to three orders of magnitude above what players actually see, so it
+  // was measuring something else — probably a rare-item-only counter).
+  //
+  // Which rank to key off of matters a lot: the LAST available rank on a page (what this used at
+  // first) isn't comparable across battles, because what rank ends up last depends only on how many
+  // total entrants there are, not on which tier that rank corresponds to — a battle with only 7
+  // entrants would show a near-zero "floor" at rank 7 that may not even earn a real item, while a
+  // battle with 900 would show a top-10 cutoff instead. Confirmed directly against a real small
+  // battle (7 defenders): rank 4 ("Richt", 6.43k damage) was identified as earning "uncommon boots" —
+  // a specific, recognizable tier — so rank 4 is used as the fixed reference point for EVERY battle
+  // regardless of its size, making the comparison apples-to-apples ("damage needed for this same
+  // tier here vs. there"), falling back to whatever the worst available rank is only when a side has
+  // fewer than 4 entrants total. Whichever side (attacker or defender) needs less damage to clear
+  // rank 4 is the one shown — that's the cheap way in.
+  //
+  // We only get the top 10 per page (confirmed: direction:"backward" doesn't return the bottom of
+  // the list, still comes back sorted rank 1-10 — so there's no cheap way to read past page 1, but
+  // rank 4 always fits on it anyway).
+  //
+  // Separate from buildBattleList above (different message/kind) so the existing damage-tracker
+  // picker never pays this extra per-battle fetch — only this feature does, and only while its own
+  // popup toggle is on. Also keeps its own independent country/region name cache rather than reusing
+  // the shared countryMeta/regionMeta above — those are only populated once the full map view itself
+  // has rendered (buildLookups, gated on map.getSource("regions")), which this feature shouldn't have
+  // to depend on since it's meant to work from any page.
+  //
+  // Cost: up to 3 requests per scanned battle (getLiveBattleData + getRanking ×2 sides), so the scan
+  // cap is lower and the refresh slower than a single-request-per-battle feature would need.
+  const CHEAP_LOOT_CONCURRENCY = 6;
+  const CHEAP_LOOT_SCAN_CAP = 40;
+  const CHEAP_LOOT_TOP_N = 10;
+
+  let cheapLootCountryMeta = null; // countryId -> { name, code } — lazy, independent of the map view
+  let cheapLootRegionMeta = null;  // regionId  -> { name }       — same
+
+  const ensureCheapLootMeta = async () => {
+    if (cheapLootCountryMeta && cheapLootRegionMeta) return;
+    const [countries, regions] = await Promise.allSettled([
+      trpcNull("country.getAllCountries"),
+      trpcRaw("region.getRegionsObject", {}),
+    ]);
+    cheapLootCountryMeta = {};
+    if (countries.status === "fulfilled") {
+      const arr = Array.isArray(countries.value) ? countries.value : Object.values(countries.value || {});
+      for (const c of arr) if (c && c._id) cheapLootCountryMeta[c._id] = { name: c.name, code: c.code };
+    }
+    cheapLootRegionMeta = {};
+    if (regions.status === "fulfilled") {
+      const robj = (regions.value && regions.value.json) || regions.value || {};
+      for (const id in robj) {
+        const r = robj[id];
+        if (r && r.name) cheapLootRegionMeta[id] = { name: r.name };
+      }
+    }
+  };
+  const cheapLootCountryLabel = (cid) => {
+    const m = cheapLootCountryMeta && cheapLootCountryMeta[cid];
+    return { name: (m && m.name) || "?", code: (m && m.code) || "" };
+  };
+
+  const CHEAP_LOOT_TARGET_RANK = 4; // see file-top comment — a fixed, comparable reference rank
+
+  // The server only seems to fill in a rank's own lootItem on some periodic pass, not instantly —
+  // most live ranks sit without one for a while. Rank directly determines tier, though, so the
+  // nearest rank (by index distance, searching outward both ways) that DOES have a lootItem
+  // already is a close stand-in — `exact` says whether it's this rank's own item or a neighbor's.
+  // Returns {item: null, exact: true} only if nothing in the whole list has one yet.
+  const nearestLootItem = (items, idx) => {
+    if (items[idx] && items[idx].lootItem) return { item: items[idx].lootItem, exact: true };
+    for (let dist = 1; dist < items.length; dist++) {
+      const lo = idx - dist, hi = idx + dist;
+      if (lo >= 0 && items[lo] && items[lo].lootItem) return { item: items[lo].lootItem, exact: false };
+      if (hi < items.length && items[hi] && items[hi].lootItem) return { item: items[hi].lootItem, exact: false };
+    }
+    return { item: null, exact: true };
+  };
+
+  // Damage value of rank CHEAP_LOOT_TARGET_RANK (or the worst available rank, for a side with fewer
+  // entrants than that) for one side's live round ranking, plus that entry's own lootItem (or the
+  // nearest rank's, see nearestLootItem above) — what cracking the threshold currently gets you —
+  // how many total entrants that ranking has (== getUserRankingPosition's own "total", confirmed),
+  // and the full top-10 list itself (kept around so pass 2 can look up the viewer's own lootItem
+  // without another request, if their own rank happens to fall within it). Returns null if that
+  // side has no entrants yet (round just started, nobody's hit for it yet).
+  const fetchSideThreshold = async (roundId, side) => {
+    const raw = await trpcRaw("battleRanking.getRanking", {
+      roundId, side, type: "user", dataType: "damage", limit: 10, direction: "forward",
+    });
+    const d = (raw && raw.json) || raw || {};
+    const items = Array.isArray(d.items) ? d.items : [];
+    if (items.length === 0) return null;
+    const idx = Math.min(CHEAP_LOOT_TARGET_RANK, items.length) - 1;
+    const target = items[idx];
+    const near = nearestLootItem(items, idx);
+    return {
+      threshold: Number(target.value) || 0,
+      entrants: Number(d.itemCount) || items.length,
+      thresholdItem: near.item,
+      thresholdItemExact: near.exact,
+      items,
+    };
+  };
+
+  // scanCap lets the popup's "scan more battles" button opt into a one-off bigger pass on demand,
+  // without raising the cost of every automatic refresh — the default stays CHEAP_LOOT_SCAN_CAP.
+  // Pass the literal string "all" to scan every currently active battle with no cap at all.
+  // reqId is echoed back verbatim in every response so the isolated-world panel can tell a stale
+  // response (e.g. a 40-battle auto-refresh that was already in flight) apart from the response to
+  // whichever request it most recently sent (e.g. a "scan all" click) — without this, a slower
+  // request's result could get silently overwritten by a faster, older one resolving later.
+  // totalActive/scannedCount are also echoed back so the panel can tell the user how many active
+  // battles exist in total and whether this scan already covered all of them (hiding/relabeling the
+  // "scan more" button once there's nothing more to find).
+  const buildCheapLootList = async (scanCap, reqId) => {
+    let grouped;
+    try {
+      grouped = await trpcRaw("battle.getGroupedActiveBattles", {});
+    } catch (_) {
+      window.postMessage({ __wdl: CHANNEL, kind: "cheapLoot", battles: [], reqId }, location.origin);
+      return;
+    }
+    const g = (grouped && grouped.json) || grouped || {};
+    const order = ["favorites", "yourCountry", "orders", "enemy", "withBounty", "allies", "other", "tournament"];
+    const seen = new Map(); // battleId -> group
+    for (const grp of order) {
+      const ids = Array.isArray(g[grp]) ? g[grp] : [];
+      for (const id of ids) if (typeof id === "string" && !seen.has(id)) seen.set(id, grp);
+    }
+    const allIds = [...seen.keys()];
+    const totalActive = allIds.length;
+    const cap = scanCap === "all" ? totalActive : (Number(scanCap) > 0 ? Number(scanCap) : CHEAP_LOOT_SCAN_CAP);
+    const ids = allIds.slice(0, cap);
+
+    // Pass 1 (cheap — small payloads, no name lookups yet): current round + per-side thresholds for
+    // every scanned battle, so we can rank before spending any getById calls on names.
+    const scanned = await mapLimit(ids, CHEAP_LOOT_CONCURRENCY, async (id) => {
+      try {
+        const live = await trpcRaw("battle.getLiveBattleData", { battleId: id });
+        const d = (live && live.json) || live || {};
+        const roundId = d.round && d.round.roundId;
+        if (!roundId || d.round.isActive === false) return null;
+
+        const [att, def] = await Promise.all([
+          fetchSideThreshold(roundId, "attacker").catch(() => null),
+          fetchSideThreshold(roundId, "defender").catch(() => null),
+        ]);
+        const candidates = [
+          att && { side: "attacker", ...att },
+          def && { side: "defender", ...def },
+        ].filter(Boolean);
+        if (candidates.length === 0) return null;
+        const best = candidates.reduce((a, b) => (a.threshold <= b.threshold ? a : b));
+        return {
+          battleId: id, group: seen.get(id), roundId,
+          threshold: best.threshold, thresholdSide: best.side, entrants: best.entrants,
+          thresholdItem: best.thresholdItem, items: best.items,
+        };
+      } catch (_) {
+        return null;
+      }
+    });
+    // Lowest damage-needed-to-reach-rank-4 first — the cheapest battles to grab decent loot in.
+    const ranked = scanned.filter(Boolean).sort((a, b) => a.threshold - b.threshold).slice(0, CHEAP_LOOT_TOP_N);
+
+    // Pass 2 (only for the shortlist): names/region, independent of the map's own lookups (see
+    // file-top comment) so this works even if the map view has never been opened this session. Also
+    // fetches the viewer's OWN position in that same round+side ranking (one more cheap call), so
+    // the panel can say whether they've already dealt enough damage for loot this round, and show
+    // their own item if their rank happens to land inside the top 10 we already fetched.
+    await ensureCheapLootMeta();
+    const withNames = await Promise.all(ranked.map(async (b) => {
+      const { items, ...rest } = b; // items was only needed to resolve the viewer's own item below
+      let regionName = null, attacker = cheapLootCountryLabel(null), defender = cheapLootCountryLabel(null);
+      try {
+        const d = await trpcRaw("battle.getById", { battleId: b.battleId });
+        const region = d && d.defender && d.defender.region;
+        regionName = (region && cheapLootRegionMeta[region] && cheapLootRegionMeta[region].name) || null;
+        attacker = cheapLootCountryLabel(d && d.attacker && d.attacker.country);
+        defender = cheapLootCountryLabel(d && d.defender && d.defender.country);
+      } catch (_) {
+        // keep the "?" placeholders above
+      }
+
+      let own = null;
+      try {
+        const raw = await trpcRaw("battleRanking.getUserRankingPosition", {
+          roundId: b.roundId, side: b.thresholdSide, type: "user", dataType: "damage",
+        });
+        const p = (raw && raw.json) || raw || {};
+        const position = Number(p.position);
+        const value = Number(p.value) || 0;
+        if (position >= 1) {
+          const near = position <= items.length ? nearestLootItem(items, position - 1) : { item: null, exact: true };
+          own = { position, value, qualifies: value >= b.threshold, item: near.item, itemExact: near.exact };
+        } else {
+          own = { position: -1, value: 0, qualifies: false, item: null, itemExact: true };
+        }
+      } catch (_) {
+        // own stays null — "unknown" rather than a false "haven't fought here"
+      }
+
+      return { ...rest, regionName, attacker, defender, own };
+    }));
+
+    window.postMessage(
+      { __wdl: CHANNEL, kind: "cheapLoot", battles: withNames, reqId, totalActive, scannedCount: ids.length },
+      location.origin
+    );
+  };
+
+  // ---- "My battle loot" (see extension/cheap-loot.js) --------------------
+  // battleLootSummary.getMyActiveRecap() — no params — confirmed live: a single call returns, for
+  // every battle the logged-in player is CURRENTLY active in (their own battle-history cache, not a
+  // scan), damage/hit totals plus "expectedItems": what item they're on track for, each tagged
+  // scope:"battle" (their best rank across the whole battle so far) or scope:"round" (their best
+  // rank in the current round specifically) — exactly "what gear would I get right now," no fan-out
+  // needed at all, unlike the ranked-battle scan above.
+  const buildMyLootList = async (reqId) => {
+    let raw;
+    try {
+      raw = await trpcRaw("battleLootSummary.getMyActiveRecap", {});
+    } catch (_) {
+      window.postMessage({ __wdl: CHANNEL, kind: "myLoot", battles: [], reqId }, location.origin);
+      return;
+    }
+    const d = (raw && raw.json) || raw || {};
+    const battles = Array.isArray(d.battles) ? d.battles : [];
+
+    await ensureCheapLootMeta();
+    const withNames = await Promise.all(battles.map(async (b) => {
+      let regionName = null, attacker = cheapLootCountryLabel(null), defender = cheapLootCountryLabel(null);
+      try {
+        const bd = await trpcRaw("battle.getById", { battleId: b.battleId });
+        const region = bd && bd.defender && bd.defender.region;
+        regionName = (region && cheapLootRegionMeta[region] && cheapLootRegionMeta[region].name) || null;
+        attacker = cheapLootCountryLabel(bd && bd.attacker && bd.attacker.country);
+        defender = cheapLootCountryLabel(bd && bd.defender && bd.defender.country);
+      } catch (_) {
+        // keep the "?" placeholders above
+      }
+      const expected = Array.isArray(b.expectedItems) ? b.expectedItems : [];
+      return {
+        battleId: b.battleId,
+        hits: Number(b.hits) || 0,
+        totalDmg: Number(b.totalDmg) || 0,
+        regionName, attacker, defender,
+        battleItem: expected.find((x) => x.scope === "battle") || null,
+        roundItem: expected.find((x) => x.scope === "round") || null,
+      };
+    }));
+
+    window.postMessage({ __wdl: CHANNEL, kind: "myLoot", battles: withNames, reqId }, location.origin);
+  };
+
+  // ---- SPA navigation (see extension/cheap-loot.js) ----------------------
+  // Only callable from MAIN world, since window.next is the page's own global, not visible from an
+  // ISOLATED content script — this is why cheap-loot.js (which needs browser.storage, so it can't
+  // run in MAIN world itself) asks for navigation via postMessage instead of doing it directly.
+  // WarEra is Next.js (confirmed: window.next.router exists) — pushing through its own router avoids
+  // a full reload; a plain pushState+dispatched popstate event does NOT work (confirmed: it updates
+  // the URL bar without updating the rendered view, leaving the two out of sync), because Next's
+  // router keeps its own internal state rather than just reacting to native popstate.
+  const navigateTo = (path) => {
+    const router = window.next && window.next.router;
+    const fallback = () => { window.location.assign(path); };
+    if (typeof (router && router.push) !== "function") { fallback(); return; }
+    try {
+      Promise.resolve(router.push.call(router, path)).catch(fallback);
+    } catch (_) {
+      fallback();
+    }
+  };
+
   // ---- wiring -----------------------------------------------------------
   window.addEventListener("message", (e) => {
     if (e.source !== window || e.origin !== location.origin) return;
@@ -2653,6 +2934,9 @@
     else if (d.kind === "setPanelPinned") setPanelPinned(d.panelId, !!d.pinned);
     else if (d.kind === "setCountryPanelPinned") setCountryPanelPinned(d.panelId, !!d.pinned);
     else if (d.kind === "requestBattleList") buildBattleList();
+    else if (d.kind === "requestCheapLoot") buildCheapLootList(d.scanCap, d.reqId);
+    else if (d.kind === "requestMyLoot") buildMyLootList(d.reqId);
+    else if (d.kind === "navigateTo") navigateTo(d.path);
     else if (d.kind === "requestCountryList") sendCountryList();
     else if (d.kind === "requestMuList") ensureMuList();
     else if (d.kind === "unregisterCountryPanel") unregisterCountryPanel(d.panelId);
