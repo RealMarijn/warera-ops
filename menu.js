@@ -13,7 +13,7 @@
 //   accountInventoryValueEnabled -> total inventory value on country/MU account pages (account-inventory-value.js)
 //   intelFeedEnabled      -> third-party intel feed notifications (intel-feed.js), whitelist-gated
 //   spendableRegenEnabled -> HP/Hunger "safe to spend before debuff ends" HUD label (hud-regen.js)
-//   cheapLootEnabled      -> floating "cheap loot right now" + "my battles" panel (cheap-loot.js)
+//   cheapLootEnabled      -> floating "cheapest loot right now, game-wide" panel (cheap-loot.js), whitelist-gated
 const toggles = [
   { el: document.getElementById("toggle-stats"), key: "warera-ops-enabled", defaultOn: true },
   { el: document.getElementById("toggle-dmg"), key: "wdlEnabled", defaultOn: true },
@@ -34,7 +34,7 @@ const toggles = [
   // Battle-view stat features (watched by their own feature scripts, e.g. battle-contracts.js).
   { el: document.getElementById("toggle-open-contracts"), key: "openContractsEnabled", defaultOn: true },
   { el: document.getElementById("toggle-battle-bonus"), key: "battleBonusEnabled", defaultOn: true },
-  // Off by default — scans up to 40 active battles' worth of extra requests per refresh, opt-in.
+  // Off by default, opt-in — whitelist-gated (see authGatedEls below).
   { el: document.getElementById("toggle-cheap-loot"), key: "cheapLootEnabled", defaultOn: false },
   // Inventory/account page features (watched by their own feature scripts).
   { el: document.getElementById("toggle-inventory-export"), key: "inventoryExportEnabled", defaultOn: true },
@@ -95,7 +95,7 @@ const mapCountEl = document.getElementById("map-count");
 // rows only exist for logged-in (approved) users. Hidden until auth resolves, and not counted in
 // the "N on" pill while hidden.
 const authGatedEls = new Set(
-  ["showBasesEnabled", "showBunkersEnabled", "showResistanceEnabled", "showProxyEnabled", "battleBonusEnabled", "intelFeedEnabled"]
+  ["showBasesEnabled", "showBunkersEnabled", "showResistanceEnabled", "showProxyEnabled", "battleBonusEnabled", "intelFeedEnabled", "cheapLootEnabled"]
     .map((k) => toggles.find((t) => t.key === k)?.el).filter(Boolean),
 );
 const authGatedRows = [
@@ -105,6 +105,7 @@ const authGatedRows = [
   document.getElementById("row-proxy"),
   document.getElementById("row-battle-bonus"),
   document.getElementById("row-intel"),
+  document.getElementById("row-cheap-loot"),
 ].filter(Boolean);
 let authGated = true; // assume not-approved until WARERA_OPS_AUTH_STATUS says otherwise
 

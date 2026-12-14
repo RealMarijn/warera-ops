@@ -46,7 +46,7 @@ A browser extension (Firefox and Chrome, Manifest V3) that adds extra stats, a l
 - **LIVE Damage tracker** — floating window(s) with real-time damage-flow lines per battle, colour-coded and sized by country, plus a K/min timeline. Pick any active battle from a searchable dropdown; open several windows to watch multiple battles at once.
 - **Country/MU damage** — a companion window that tracks one country's/MU's damage across every active battle it's involved in, including via allies/mercenaries — Total or Now (since last reset), colour-split by attacker/defender ratio, plus its own timeline.
 - **Damage bonuses** — a "Bonuses" button beside each side's own bonus number, showing the Citizens/Allies/Pact/Other breakdown on hover.
-- **Cheap Loot Finder** (off by default — opt-in) — a floating panel with two tabs: **Cheap Loot** lists active battles where the least damage is currently needed to beat rank 4 of that battle's live round ranking (loot is awarded by rank), and **My Battles** shows what item you're currently on track to get in each battle you've recently fought in. Rows are clickable to jump straight to that battle.
+- **Cheap Loot Finder** (off by default — opt-in, whitelist-gated) — a floating panel listing the cheapest loot available right now across every currently active battle in the game, split into its per-round and per-battle reward pools. Rows turn green once you've already dealt enough damage to qualify, and are clickable to jump straight to that battle.
 
 ### Map
 

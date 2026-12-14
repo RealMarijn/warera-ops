@@ -36,10 +36,11 @@
     :host { all: initial; }
     .panel { position: fixed; top: 24px; right: 24px; width: 210px; z-index: 2147483646;
       box-sizing: border-box; font-family: "Saira", system-ui, sans-serif; color: #e8e8ea;
-      background: rgba(18,20,26,.92); border: 1px solid rgba(255,255,255,.12);
-      border-radius: 10px; box-shadow: 0 8px 30px rgba(0,0,0,.5); }
+      background: rgba(16,17,20,.98); border: 1px solid rgba(255,255,255,.14);
+      border-radius: 4px; box-shadow: 0 6px 20px rgba(0,0,0,.6); }
     .hdr { display:flex; align-items:center; gap:8px; padding:8px 10px; cursor:move;
-      border-bottom:1px solid rgba(255,255,255,.08); font-weight:700; font-size:13px; }
+      background: rgba(8,9,11,.98); border-bottom:1px solid rgba(214,140,80,.4);
+      border-top-left-radius: 4px; border-top-right-radius: 4px; font-weight:700; font-size:13px; }
     .hdr .sp { flex:1; }
     .hdr button { all:unset; cursor:pointer; opacity:.6; font-size:11px; padding:1px 5px;
       border:1px solid rgba(255,255,255,.14); border-radius:5px; }

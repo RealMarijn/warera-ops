@@ -200,8 +200,8 @@
       box-sizing: border-box; display: flex; flex-direction: column; max-height: calc(100vh - 48px);
       min-width: 280px; min-height: 160px;
       font-family: "Saira", system-ui, sans-serif; color: #e8e8ea;
-      background: rgba(18,20,26,.92); border: 1px solid rgba(255,255,255,.12);
-      border-radius: 10px; box-shadow: 0 8px 30px rgba(0,0,0,.5);
+      background: rgba(16,17,20,.98); border: 1px solid rgba(255,255,255,.14);
+      border-radius: 4px; box-shadow: 0 6px 20px rgba(0,0,0,.6);
       transition: box-shadow .15s; }
     .panel.active { box-shadow: 0 0 0 2px rgba(255,255,255,.55), 0 10px 34px rgba(0,0,0,.55); }
     .hrsz { display:block; flex:none; height:9px; cursor:ns-resize; position:relative; }
@@ -209,7 +209,8 @@
       transform:translate(-50%,-50%); border-radius:2px; background:rgba(255,255,255,.22); }
     .hrsz:hover::after { background:rgba(255,255,255,.4); }
     .hdr { display:flex; align-items:center; gap:8px; padding:8px 10px; cursor:move;
-      border-bottom:1px solid rgba(255,255,255,.08); font-weight:700; font-size:13px; }
+      background: rgba(8,9,11,.98); border-bottom:1px solid rgba(214,140,80,.4);
+      border-top-left-radius: 4px; border-top-right-radius: 4px; font-weight:700; font-size:13px; }
     .hdr .dot { width:8px; height:8px; border-radius:50%; background:#4ade80; box-shadow:0 0 8px #4ade80; flex:none; }
     .hdr .ttl { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
     .hdr .sp { flex:1; }
@@ -1168,11 +1169,12 @@
     .cp { position: fixed; top: 24px; right: 24px; width: 260px; box-sizing: border-box; z-index: ${Z_BASE};
       display:flex; flex-direction:column; max-height: calc(100vh - 48px); min-height: 0;
       font-family: "Saira", system-ui, sans-serif; color: #e8e8ea;
-      background: rgba(18,20,26,.92); border: 1px solid rgba(255,255,255,.12);
-      border-radius: 10px; box-shadow: 0 8px 30px rgba(0,0,0,.5); transition: box-shadow .15s; }
+      background: rgba(16,17,20,.98); border: 1px solid rgba(255,255,255,.14);
+      border-radius: 4px; box-shadow: 0 6px 20px rgba(0,0,0,.6); transition: box-shadow .15s; }
     .cp.active { box-shadow: 0 0 0 2px rgba(255,255,255,.55), 0 10px 34px rgba(0,0,0,.55); }
     .h { display:flex; align-items:center; gap:6px; padding:8px 10px; cursor:move; font-weight:700; font-size:12px;
-      border-bottom:1px solid rgba(255,255,255,.08); flex:none; }
+      background: rgba(8,9,11,.98); border-bottom:1px solid rgba(214,140,80,.4);
+      border-top-left-radius: 4px; border-top-right-radius: 4px; flex:none; }
     .h .dot { width:8px; height:8px; border-radius:50%; background:#ffcc44; box-shadow:0 0 8px #ffcc44; flex:none; }
     .h .ttl { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
     .h .sp { flex:1; }

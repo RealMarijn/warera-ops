@@ -171,12 +171,24 @@
       width: "2px", background: RED, boxShadow: "0 0 0 1px #000, " + RED_HALO,
     });
 
+    // Tried floating this entirely above the bar instead of centered on it, to dodge WarEra's own
+    // current/max text — reverted: the Health bar sits right at the top of the HUD, right at the top
+    // of the viewport, so "above the bar" had nowhere to go and got clipped off-screen entirely
+    // (confirmed live — worse than the overlap it was meant to fix). Vertically centered on the bar,
+    // same as before, with the dark pill background kept so it still reads as a distinct badge.
+    //
+    // Horizontal position is deliberately NOT tied to `pct` (the floor line's own x-position) — pct
+    // is frequently 0% or near 100% (e.g. a fully-recoverable or barely-recoverable floor), which
+    // jammed the label into the bar's edge, on top of the icon or the native current/max text.
+    // Fixed at the bar's horizontal middle instead, regardless of where the floor line itself sits.
     const label = document.createElement("div");
     label.textContent = "↓" + fmtAmt(amount);
     Object.assign(label.style, {
-      position: "absolute", top: "50%", left: pct + "%",
-      transform: "translate(calc(-100% - 4px), -50%)",
-      color: RED, textShadow: RED_HALO, fontWeight: "700", fontSize: "11px", whiteSpace: "nowrap",
+      position: "absolute", top: "50%", left: "50%",
+      transform: "translate(-50%, -50%)",
+      background: "rgba(0,0,0,0.75)", boxShadow: "0 0 0 1px rgba(255,255,255,0.1)",
+      color: RED, textShadow: RED_HALO, fontWeight: "700", fontSize: "10px",
+      padding: "0 3px", borderRadius: "3px", lineHeight: "1.5", whiteSpace: "nowrap",
     });
 
     overlay.appendChild(line);
