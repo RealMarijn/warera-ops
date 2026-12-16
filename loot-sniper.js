@@ -241,7 +241,8 @@
   function makeDraggable(panel, handle) {
     let dragging = false, offX = 0, offY = 0;
     handle.addEventListener("mousedown", (e) => {
-      if (e.target.closest("[data-close]") || e.target.closest("[data-rarity]") || e.target.closest("[data-refresh]")) return;
+      if (e.target.closest("[data-close]") || e.target.closest("[data-rarity]") ||
+          e.target.closest("[data-refresh]") || e.target.closest("[data-minimize]")) return;
       dragging = true;
       const r = panel.getBoundingClientRect();
       offX = e.clientX - r.left; offY = e.clientY - r.top;
@@ -255,14 +256,23 @@
     window.addEventListener("mouseup", () => { dragging = false; });
   }
 
-  // Common (r=1) has no chip — loot never drops at that rarity in practice, so filtering for it is
-  // pointless. Exclusive single-select (see the click handler below): clicking a chip shows ONLY that
-  // rarity, replacing whatever was selected before, rather than toggling it into a multi-select set.
+  // Common (r=1) is never offered — loot never drops at that rarity in practice, so filtering for it
+  // is pointless. Otherwise exclusive single-select (see the click handler below): clicking a chip
+  // shows ONLY that rarity (or, for "All", every rarity at once), replacing whatever was selected
+  // before, rather than toggling things into a multi-select set.
+  const ALL_RARITIES = [2, 3, 4, 5, 6];
+  const isAllSelected = () => ALL_RARITIES.every((r) => selectedRarities.has(r)) && selectedRarities.size === ALL_RARITIES.length;
+
   function rarityChipsHTML() {
     const out = [];
+    const allOn = isAllSelected();
+    out.push(`<span data-rarity="all" role="button" title="Show every rarity (heaviest scan — pages all the way down)"
+      style="cursor:pointer;user-select:none;font-size:12.5px;font-weight:700;padding:4px 11px;border-radius:999px;
+      border:1px solid #eef0f4;color:${allOn ? "#0b0d0f" : "#eef0f4"};background:${allOn ? "#eef0f4" : "transparent"};
+      opacity:${allOn ? "1" : "0.75"};transition:all .1s;">All</span>`);
     for (let r = 2; r <= 6; r++) {
       const name = RARITY_NAMES[r - 1];
-      const on = selectedRarities.has(r);
+      const on = !allOn && selectedRarities.has(r);
       const col = RARITY_COLORS[r - 1];
       out.push(`<span data-rarity="${r}" role="button" title="Show only ${esc(name)}"
         style="cursor:pointer;user-select:none;font-size:12.5px;font-weight:700;padding:4px 11px;border-radius:999px;
@@ -271,6 +281,8 @@
     }
     return out.join("");
   }
+
+  let minimized = false;
 
   function ensurePanel() {
     let panel = document.getElementById(PANEL_ID);
@@ -292,26 +304,40 @@
         <span>Loot sniper</span>
         <span style="display:flex;align-items:center;gap:12px;">
           <span data-refresh title="Rescan now (auto-updates every ~3 min)" style="cursor:pointer;opacity:0.7;">↻</span>
+          <span data-minimize title="Minimize" style="cursor:pointer;opacity:0.7;">▾</span>
           <span data-close title="Turn off (WarEra Ops popup)" style="cursor:pointer;opacity:0.7;padding:0 2px;">✕</span>
         </span>
       </div>
-      <div style="padding:9px 12px 5px;flex:0 0 auto;">
-        <div style="font-size:9.5px;letter-spacing:.4px;text-transform:uppercase;opacity:0.5;margin-bottom:6px;">Rarities to snipe</div>
-        <div data-rarities style="display:flex;flex-wrap:nowrap;gap:5px;">${rarityChipsHTML()}</div>
+      <div data-content style="display:flex;flex-direction:column;flex:1 1 auto;min-height:0;">
+        <div style="padding:9px 12px 5px;flex:0 0 auto;">
+          <div style="font-size:9.5px;letter-spacing:.4px;text-transform:uppercase;opacity:0.5;margin-bottom:6px;">Rarities to snipe</div>
+          <div data-rarities style="display:flex;flex-wrap:nowrap;gap:5px;">${rarityChipsHTML()}</div>
+        </div>
+        <div data-status style="padding:2px 12px 5px;font-size:10px;opacity:0.6;flex:0 0 auto;"></div>
+        <div data-body style="padding:0 10px 10px;overflow-y:auto;flex:1 1 auto;min-height:0;"></div>
       </div>
-      <div data-status style="padding:2px 12px 5px;font-size:10px;opacity:0.6;flex:0 0 auto;"></div>
-      <div data-body style="padding:0 10px 10px;overflow-y:auto;flex:1 1 auto;min-height:0;"></div>
     `;
     document.body.appendChild(panel);
     panel.querySelector("[data-close]").addEventListener("click", () => {
       browser.storage.local.set({ [FEATURE_KEY]: false });
     });
     panel.querySelector("[data-refresh]").addEventListener("click", () => requestScan(true));
+    // Minimize just hides the content below the header — scanning keeps running in the background
+    // (so results are already there the moment it's expanded again), only the display is collapsed.
+    // Not persisted across reloads, same as this extension's other panel collapse toggles.
+    panel.querySelector("[data-minimize]").addEventListener("click", () => {
+      minimized = !minimized;
+      const content = panel.querySelector("[data-content]");
+      const btn = panel.querySelector("[data-minimize]");
+      content.style.display = minimized ? "none" : "flex";
+      btn.textContent = minimized ? "▸" : "▾";
+      btn.title = minimized ? "Expand" : "Minimize";
+    });
     panel.querySelector("[data-rarities]").addEventListener("click", (e) => {
       const chip = e.target.closest("[data-rarity]");
       if (!chip) return;
-      const r = parseInt(chip.getAttribute("data-rarity"), 10);
-      selectedRarities = new Set([r]); // exclusive — replaces the selection, doesn't add to it
+      const raw = chip.getAttribute("data-rarity");
+      selectedRarities = raw === "all" ? new Set(ALL_RARITIES) : new Set([parseInt(raw, 10)]); // exclusive — replaces the selection, doesn't add to it
       browser.storage.local.set({ [RARITIES_KEY]: [...selectedRarities] });
       refreshChips();
       requestScan();
@@ -326,6 +352,7 @@
       if (window.WarEraOps && window.WarEraOps.unregisterPanel) window.WarEraOps.unregisterPanel(p);
       p.remove();
     }
+    minimized = false; // next open starts expanded, not stuck minimized from a previous session
   }
   function refreshChips() {
     const host = document.getElementById(PANEL_ID)?.querySelector("[data-rarities]");
@@ -371,11 +398,17 @@
   let latestReqByKey = {};   // key -> most recent reqId, to drop superseded answers
   let ownReqSeq = 0;
   let lastRows = [];         // the rows currently on screen, so an ownPosition reply can re-render them
+  let seenHitIds = new Set(); // roundDamages.hit _id's already applied — dedupes a replayed "ownHit"
   const rowKey = (r) => r.id + ":" + r.pool;
 
   function ensureOwnPositions(rows) {
+    // "All" can now put several rarity rows on the same (battleId, pool) — own damage dealt doesn't
+    // vary by rarity, so dedupe by rowKey instead of firing one redundant request per rarity row.
+    const seen = new Set();
     for (const r of rows) {
       const key = rowKey(r);
+      if (seen.has(key)) continue;
+      seen.add(key);
       if (!(key in ownByKey)) ownByKey[key] = undefined; // first sight — render as loading until it resolves
       ownReqSeq++;
       latestReqByKey[key] = ownReqSeq;
@@ -393,13 +426,46 @@
   function onOwnMessage(e) {
     if (e.source !== window || e.origin !== window.location.origin) return;
     const d = e.data;
-    if (!d || d.__wdl !== CHANNEL || d.kind !== "ownPosition") return;
+    if (!d || d.__wdl !== CHANNEL) return;
     if (!eff()) return;
-    const key = d.battleId + ":" + d.pool;
-    if (!(key in ownByKey)) return;                 // not a row we're tracking
-    if (latestReqByKey[key] !== d.reqId) return;    // superseded by a newer request — ignore
-    ownByKey[key] = d.position === null ? null : { position: d.position, value: d.value };
-    renderRows(lastRows, false);
+
+    if (d.kind === "ownPosition") {
+      const key = d.battleId + ":" + d.pool;
+      if (!(key in ownByKey)) return;                 // not a row we're tracking
+      if (latestReqByKey[key] !== d.reqId) return;    // superseded by a newer request — ignore
+      const prev = ownByKey[key];
+      const incoming = d.position === null ? null : { position: d.position, value: d.value };
+      // This endpoint is confirmed to lag up to a couple of minutes behind a real hit — never let a
+      // late, still-stale read regress a value an "ownHit" below has already bumped optimistically.
+      ownByKey[key] = (incoming && prev && prev.value > incoming.value)
+        ? { position: Math.max(prev.position || 0, incoming.position), value: prev.value }
+        : incoming;
+      renderRows(lastRows, false);
+      return;
+    }
+
+    if (d.kind === "ownHit") {
+      // Instant path: the attack/defend button's own response (see hook.js), not subject to the
+      // ranking endpoint's lag at all. "round" has an authoritative total straight from the hit
+      // response (userRoundDamages); "battle" (cumulative across every round) has no such total here,
+      // so we accumulate this hit's own damage onto whatever we already had — see ensureOwnPositions'
+      // dedupe-by-rowKey comment for why battle/round share damage-dealt tracking either way.
+      if (d.hitId) { if (seenHitIds.has(d.hitId)) return; seenHitIds.add(d.hitId); }
+      let changed = false;
+      const battleKey = d.battleId + ":battle";
+      if (battleKey in ownByKey) {
+        const prevVal = (ownByKey[battleKey] && ownByKey[battleKey].value) || 0;
+        ownByKey[battleKey] = { position: 1, value: prevVal + d.damages };
+        changed = true;
+      }
+      const roundKey = d.battleId + ":round";
+      if (roundKey in ownByKey && d.roundTotal != null) {
+        const prevVal = (ownByKey[roundKey] && ownByKey[roundKey].value) || 0;
+        ownByKey[roundKey] = { position: 1, value: Math.max(prevVal, d.roundTotal) };
+        changed = true;
+      }
+      if (changed) renderRows(lastRows, false);
+    }
   }
 
   function renderRows(rows, scanning) {
@@ -506,15 +572,18 @@
             entry = { at: Date.now(), cheapest, capped, coveredDownTo: minSel };
             poolCache.set(cacheKey, entry);
           }
-          // the cheapest snipe among the selected rarities for this pool = lowest value found
-          let best = null;
+          // One row per rarity actually found among the selected ones (not just the single cheapest) —
+          // with "All" selected, lower rarities are always cheaper (rarity decreases with depth), so
+          // collapsing to "the" cheapest would always just show Uncommon and hide every other rarity's
+          // opportunity entirely. `capped` only ever applies to the deepest tier a given scan reached
+          // (entry.coveredDownTo) — rarities above that were already fully resolved before the scan
+          // stopped, so tagging every row from a capped pool as approximate would be misleading.
           for (const r of selected) {
             const c = entry.cheapest[r];
-            if (c && (!best || c.value < best.value)) best = c;
-          }
-          if (best) {
+            if (!c) continue;
             rows.push({ id: battleId, pool: p.pool, rid: p.pool === "round" ? meta.roundId : undefined,
-              dmg: best.value, code: best.code, capped: entry.capped, att: meta.att, def: meta.def });
+              dmg: c.value, code: c.code, capped: entry.capped && r === entry.coveredDownTo,
+              att: meta.att, def: meta.def });
           }
         }
         done++;
