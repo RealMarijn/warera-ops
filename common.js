@@ -66,7 +66,7 @@
     applyEnabled(changes[STORAGE_KEY].newValue !== false);
   });
 
-  // ---- Shared floating-panel look (so cheap-loot/damage-tracker/etc all match WarEra's own in-game
+  // ---- Shared floating-panel look (so the damage-tracker/country-damage/etc panels all match WarEra's own in-game
   // windows instead of each rolling its own translucent/rounded style) + a click-to-front fix for the
   // fact that WarEra's own floating windows (chat, dialogs) live in a stacking context that a static
   // z-index can never beat: an explicit z-index unconditionally wins against z-index:auto content

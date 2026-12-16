@@ -13,7 +13,7 @@
 //   accountInventoryValueEnabled -> total inventory value on country/MU account pages (account-inventory-value.js)
 //   intelFeedEnabled      -> third-party intel feed notifications (intel-feed.js), whitelist-gated
 //   spendableRegenEnabled -> HP/Hunger "safe to spend before debuff ends" HUD label (hud-regen.js)
-//   cheapLootEnabled      -> floating "cheapest loot right now, game-wide" panel (cheap-loot.js), whitelist-gated
+//   lootSniperEnabled     -> floating "snipe loot by rarity, across active battles" panel (loot-sniper.js)
 const toggles = [
   { el: document.getElementById("toggle-stats"), key: "warera-ops-enabled", defaultOn: true },
   { el: document.getElementById("toggle-dmg"), key: "wdlEnabled", defaultOn: true },
@@ -34,8 +34,10 @@ const toggles = [
   // Battle-view stat features (watched by their own feature scripts, e.g. battle-contracts.js).
   { el: document.getElementById("toggle-open-contracts"), key: "openContractsEnabled", defaultOn: true },
   { el: document.getElementById("toggle-battle-bonus"), key: "battleBonusEnabled", defaultOn: true },
-  // Off by default, opt-in — whitelist-gated (see authGatedEls below).
-  { el: document.getElementById("toggle-cheap-loot"), key: "cheapLootEnabled", defaultOn: false },
+  // Off by default, opt-in — scans the game's own API client-side (no login), so NOT auth-gated.
+  { el: document.getElementById("toggle-loot-sniper"), key: "lootSniperEnabled", defaultOn: false },
+  // Off by default, opt-in — pages the battle ranking per rarity (no login), so NOT auth-gated.
+  { el: document.getElementById("toggle-loot-thresholds"), key: "lootThresholdsEnabled", defaultOn: false },
   // Inventory/account page features (watched by their own feature scripts).
   { el: document.getElementById("toggle-inventory-export"), key: "inventoryExportEnabled", defaultOn: true },
   { el: document.getElementById("toggle-account-value"), key: "accountInventoryValueEnabled", defaultOn: true },
@@ -95,7 +97,7 @@ const mapCountEl = document.getElementById("map-count");
 // rows only exist for logged-in (approved) users. Hidden until auth resolves, and not counted in
 // the "N on" pill while hidden.
 const authGatedEls = new Set(
-  ["showBasesEnabled", "showBunkersEnabled", "showResistanceEnabled", "showProxyEnabled", "battleBonusEnabled", "intelFeedEnabled", "cheapLootEnabled"]
+  ["showBasesEnabled", "showBunkersEnabled", "showResistanceEnabled", "showProxyEnabled", "battleBonusEnabled", "intelFeedEnabled"]
     .map((k) => toggles.find((t) => t.key === k)?.el).filter(Boolean),
 );
 const authGatedRows = [
@@ -105,7 +107,6 @@ const authGatedRows = [
   document.getElementById("row-proxy"),
   document.getElementById("row-battle-bonus"),
   document.getElementById("row-intel"),
-  document.getElementById("row-cheap-loot"),
 ].filter(Boolean);
 let authGated = true; // assume not-approved until WARERA_OPS_AUTH_STATUS says otherwise
 
@@ -153,7 +154,7 @@ for (const el of mapFeatureEls) el.addEventListener("change", updateMapCount);
 // ── "Battle features" collapsible group ───────────────────────────────────
 // Same accordion pattern as the map group, for stat features injected into the
 // battle view (currently just Open contracts).
-const battleFeatureKeys = ["openContractsEnabled", "battleBonusEnabled", "cheapLootEnabled"];
+const battleFeatureKeys = ["openContractsEnabled", "battleBonusEnabled", "lootSniperEnabled", "lootThresholdsEnabled"];
 const battleFeatureEls = battleFeatureKeys
   .map((key) => toggles.find((t) => t.key === key)?.el)
   .filter(Boolean);

@@ -2622,30 +2622,22 @@
     );
   };
 
-  // ---- Cheap Loot Finder: own-position lookup (see extension/cheap-loot.js) ----------------------
-  // The game-wide battle scan + per-pool cheapest-loot computation now lives entirely on our own
-  // backend (GET /api/ext/battles/cheap-loot — see BACKEND_API.md), which reuses the exact same
-  // 120s-cached scan that already powers the companion website's premium /loot page: every currently
-  // active battle in the game, not just the ones battle.getGroupedActiveBattles happens to return for
-  // this account — what the old client-side version of this feature was limited to, before it was
-  // replaced by that endpoint (it showed far less than a competing extension backed by its own
-  // server-side scan, which this closes the gap with at no extra WarEra API cost).
-  //
-  // All that's left for THIS (MAIN-world) side to do is the one thing the backend can't: look up how
-  // much damage the logged-in player themselves has dealt in a given pool, via
-  // battleRanking.getUserRankingPosition — like every battleRanking.* call, this implicitly scopes to
-  // whoever's WarEra session cookie is attached, which only this page's own browser session can
-  // provide, backend or not.
+  // ---- Loot sniper: own-position lookup (see extension/loot-sniper.js) ---------------------------
+  // loot-sniper.js (an ISOLATED content script) finds snipeable loot per battle, but the one thing it
+  // can't do from there is look up how much damage the logged-in player THEMSELVES has already dealt
+  // in a given pool — battleRanking.getUserRankingPosition, like every battleRanking.* call, implicitly
+  // scopes to whoever's WarEra session cookie is attached, which only this page's own (MAIN-world)
+  // browser session can provide. So the panel asks this helper over the shared postMessage channel.
   //
   // side MUST be "merged" — loot is awarded from a SINGLE ranking spanning BOTH sides' damage
   // combined (confirmed via a live 400 error listing the side enum as 'attacker' | 'defender' |
   // 'merged', then confirmed again by querying 'merged' directly and seeing its rank-1 value match
   // the live battle page's own attacker-side rank 1 almost exactly) — so this always matches whichever
-  // pool (round or battle-cumulative, per the backend row's own "pool" field) the extension is asking
-  // about, regardless of which side the viewer actually fought on.
+  // pool (round or battle-cumulative, per the row's own "pool" field) the panel is asking about,
+  // regardless of which side the viewer actually fought on.
   // battleId/pool are echoed straight back (rather than relying on an indirect reqId lookup) since
   // the panel renders many of these concurrently, one per visible row — the row to update is already
-  // fully identified by (battleId, pool), the same key the backend's own list is keyed by.
+  // fully identified by (battleId, pool), the same key the panel keys its rows by.
   const requestOwnPosition = async (battleId, roundId, pool, reqId) => {
     const scopeParams = pool === "battle" ? { battleId } : { roundId };
     try {
@@ -2669,9 +2661,9 @@
     }
   };
 
-  // ---- SPA navigation (see extension/cheap-loot.js) ----------------------
+  // ---- SPA navigation (see extension/loot-sniper.js) ----------------------
   // Only callable from MAIN world, since window.next is the page's own global, not visible from an
-  // ISOLATED content script — this is why cheap-loot.js (which needs browser.storage, so it can't
+  // ISOLATED content script — this is why loot-sniper.js (which needs browser.storage, so it can't
   // run in MAIN world itself) asks for navigation via postMessage instead of doing it directly.
   // WarEra is Next.js (confirmed: window.next.router exists) — pushing through its own router avoids
   // a full reload; a plain pushState+dispatched popstate event does NOT work (confirmed: it updates
