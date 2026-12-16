@@ -1,6 +1,7 @@
-// Feature: on a battle page, injects one line right under the game's own ATTACK/DEFEND button
-// showing, PER gear rarity, the minimum damage needed to still snipe loot of that rarity in this
-// battle — as a coloured star per rarity + the damage, e.g. "★ 13k · ★ 212k · ★ 4.5M".
+// Feature: on a battle page, injects two lines right under the game's own ATTACK/DEFEND button
+// showing, PER gear rarity, the minimum damage needed to still snipe loot of that rarity — one line
+// for the whole battle (cumulative), one for the current round — as a coloured dot per rarity + the
+// damage, e.g. "● 13k ● 212k ● 4.5M".
 //
 // Why: the game only lets you eyeball loot thresholds by scrolling the ranking and mashing "load
 // more"; a competing tool showed only red/gold. This computes every rarity's cutoff for you at a
@@ -11,19 +12,22 @@
 // feature silently never showed up for anyone who hadn't dealt damage yet in that battle. The button
 // is always present regardless.
 //
-// How (confirmed live): the battle's MERGED damage ranking (both sides, value-descending) pre-assigns
-// a loot item to every rank; rarity decreases with depth, so the cheapest snipe for a rarity is the
-// DEEPEST rank still holding it (= lowest `value`). We page the battle-pool ranking (battleId,
-// side:"merged") down, keeping the lowest value seen per rarity, until the loot table ends. Scoped to
-// the BATTLE pool because that's what the number we sit under is (the game's own summary shows
-// battle-cumulative merged damage — confirmed it equals
-// battleRanking.getUserRankingPosition{battleId,side:merged}.value).
+// How (confirmed live): a battle has TWO INDEPENDENT loot rolls, not one filtered two ways — querying
+// battleRanking.getRanking with {battleId,...} (cumulative across the whole battle) vs {roundId,...}
+// (resets every round, roundId = battle.getById(battleId).currentRound) returns a DIFFERENT lootItem
+// for the same rank/value, deterministically (same lootItem._id on repeat calls) — e.g. rank 1 of one
+// battle held "boots6" (battle pool) and "jet" (round pool) at the exact same damage value. Each
+// MERGED damage ranking (both sides, value-descending) pre-assigns a loot item to every rank; rarity
+// decreases with depth, so the cheapest snipe for a rarity in a given pool is the DEEPEST rank still
+// holding it (= lowest `value`) in THAT pool. We page each pool's ranking down independently, keeping
+// the lowest value seen per rarity, until its loot table ends.
 //
 // Cost: reaching the low rarities (blue/green) means paging deep (their cutoffs sit hundreds–thousands
-// of ranks down), so this is opt-in (default OFF), cached per battle, and renders progressively
-// (red/gold/purple resolve in the first pages, blue/green fill in as it goes). Game API only — no login.
+// of ranks down), so this is opt-in (default OFF), cached per (battle, round), and renders
+// progressively (red/gold/purple resolve in the first pages, blue/green fill in as it goes) for both
+// pools in parallel. Game API only — no login.
 //
-// Pagination (confirmed live against the real API, see scanThresholds/forgeCursor below):
+// Pagination (confirmed live against the real API, see scanPool/forgeCursor below):
 //   - `limit` is hard-capped server-side at 100 ("Number must be less than or equal to 100") — a
 //     bigger page size isn't possible, so 100/page (same as this site's own backend scan) is already
 //     the best available.
@@ -79,10 +83,23 @@
   function findAnchor() {
     const btn = document.getElementById("attacker-hit-button") || document.getElementById("defender-hit-button");
     if (!btn) return null;
-    // One level up — the button's own immediate wrapper, not the page's broader battle layout. Our
-    // row is inserted as a sibling of this wrapper and forced onto its own line (flexBasis/width:
-    // 100%, see ensureRow) so it doesn't depend on exactly what flex row the button happens to sit in.
-    return btn.parentElement;
+    // Only ONE of attacker-hit-button/defender-hit-button exists for a given viewer (you only get an
+    // action button for your own side), so btn.parentElement alone is a narrow single-side column —
+    // reported directly, it made the row sit off to whichever side that button happened to be on
+    // instead of centered under the whole DEFEND/RESIST action row. Climb from there to the widest
+    // nearby ancestor that's still part of that row (not the whole page), using width as the signal:
+    // the shared row containing both action columns is noticeably wider than a single column.
+    let el = btn.parentElement;
+    if (!el) return null;
+    const baseWidth = el.getBoundingClientRect().width || 0;
+    let best = el;
+    let cur = el.parentElement;
+    for (let hops = 0; cur && hops < 4; hops++, cur = cur.parentElement) {
+      const w = cur.getBoundingClientRect().width || 0;
+      if (w > window.innerWidth * 0.92) break; // that's the page, not the action row — stop climbing
+      if (baseWidth > 0 && w >= baseWidth * 1.6) { best = cur; break; }
+    }
+    return best;
   }
 
   // A forged ranking-page cursor for a rank we pick ourselves — see the file-top comment for why this
@@ -117,22 +134,40 @@
     await Promise.all(runners);
   }
 
-  // ── scan: lowest (deepest) loot value per rarity in the battle pool ──────────────────────────────
+  // ── battle meta (current round) ─────────────────────────────────────────────────────────────────
+  // A battle has TWO independent loot rolls, confirmed live: querying battleRanking.getRanking with
+  // {battleId,...} (cumulative across the whole battle) vs {roundId,...} (resets each round) returns
+  // a DIFFERENT lootItem for the same rank/value, deterministically (same _id on repeat calls) — these
+  // are not the same assignment filtered differently, they're two separate loot tables. So thresholds
+  // are scanned for both pools and shown separately. currentRound comes from battle.getById.
+  const META_TTL_MS = 30000;
+  const metaCache = new Map(); // battleId -> { at, roundId }
+  async function getBattleMeta(battleId) {
+    const hit = metaCache.get(battleId);
+    if (hit && Date.now() - hit.at < META_TTL_MS) return hit;
+    let roundId = null;
+    try { const b = await api("battle.getById", { battleId }); roundId = (b && b.currentRound) || null; } catch (_) {}
+    const meta = { at: Date.now(), roundId };
+    metaCache.set(battleId, meta);
+    return meta;
+  }
+
+  // ── scan: lowest (deepest) loot value per rarity in one pool (battle-cumulative or current-round) ─
   // Page 1 is fetched alone (no cursor) since it's the only way to learn the ranking's total size
   // (`itemCount`) — every remaining page's starting rank is then already known, so they're all fetched
   // AT ONCE via forged cursors (bounded by PAGE_CONCURRENCY) instead of one round trip at a time. This
   // also reads to the ranking's true end rather than stopping at the first loot-free page — a tier
   // isn't guaranteed to be one neat contiguous band of ranks, so an early stop risked missing a
   // cheaper instance of a rarity that reappeared deeper down.
-  async function scanThresholds(battleId, onProgress) {
+  async function scanPool(rankIdParam, battleId, onProgress) {
     const cheapest = {}; // rarity -> { value, code }
     let first;
-    try { first = await api("battleRanking.getRanking", { battleId, side: "merged", type: "user", dataType: "damage", limit: 100 }); }
+    try { first = await api("battleRanking.getRanking", Object.assign({ side: "merged", type: "user", dataType: "damage", limit: 100 }, rankIdParam)); }
     catch (_) { return cheapest; }
     if (battleId !== state.battleId) return cheapest; // navigated away — bail
     const firstItems = (first && first.items) || [];
     mergeCheapest(cheapest, firstItems);
-    if (onProgress) onProgress(cheapest, false);
+    if (onProgress) onProgress(cheapest);
 
     const itemCount = (first && first.itemCount) || firstItems.length;
     if (itemCount <= firstItems.length) return cheapest; // everything fit on page 1
@@ -143,33 +178,37 @@
 
     await forEachLimit(pageStarts, PAGE_CONCURRENCY, async (startRank) => {
       if (battleId !== state.battleId) return; // navigated away mid-scan
-      const input = { battleId, side: "merged", type: "user", dataType: "damage", limit: 100, cursor: forgeCursor(startRank) };
+      const input = Object.assign({ side: "merged", type: "user", dataType: "damage", limit: 100, cursor: forgeCursor(startRank) }, rankIdParam);
       let page;
       try { page = await api("battleRanking.getRanking", input); } catch (_) { return; }
       if (battleId !== state.battleId) return;
       mergeCheapest(cheapest, (page && page.items) || []);
-      if (onProgress) onProgress(cheapest, true);
+      if (onProgress) onProgress(cheapest);
     });
     return cheapest;
   }
 
   // ── render ───────────────────────────────────────────────────────────────────────────────────────
-  function starsHTML(cheapest, scanning) {
+  // Compact by design: this sits wherever findAnchor() lands it, which is often a narrow column
+  // (reported directly — the first version wrapped each rarity onto its own line with a lot of
+  // breathing room around it, visibly bulky). A small coloured circle (not a star — also requested)
+  // plus just the number, no repeated "DMG" label (that's in the tooltip instead), tight line-height.
+  // One line per pool (battle-cumulative / current-round), each itself a single line.
+  function poolLineHTML(label, title, cheapest, scanning) {
     const parts = [];
     for (let r = 2; r <= 6; r++) { // Uncommon(green) .. Mythic(red); common is never worth showing
       const c = cheapest[r];
       if (!c) continue;
       const col = RARITY_COLORS[r - 1];
       parts.push(
-        `<span title="${esc(RARITY_NAMES[r - 1])}${c.code ? " · " + esc(String(c.code).replace(/\d+$/, "")) : ""}" style="display:inline-flex;align-items:center;gap:3px;white-space:nowrap;">` +
-        `<span style="color:${col};font-size:13px;line-height:1;">★</span>` +
-        `<span style="font-weight:700;">${esc(fmtDamage(c.value))}</span>` +
-        `<span style="opacity:0.45;font-size:9.5px;">DMG</span></span>`
+        `<div title="${esc(RARITY_NAMES[r - 1])}${c.code ? " · " + esc(String(c.code).replace(/\d+$/, "")) : ""} — ${esc(fmtDamage(c.value))} damage" style="display:flex;align-items:center;gap:4px;line-height:1.35;white-space:nowrap;">` +
+        `<span style="display:inline-block;width:6px;height:6px;min-width:6px;border-radius:50%;background:${col};"></span>` +
+        `<span style="font-weight:700;">${esc(fmtDamage(c.value))}</span></div>`
       );
     }
-    const label = `<span style="opacity:0.45;font-size:9px;letter-spacing:.4px;text-transform:uppercase;">Loot${scanning ? " …" : ""}</span>`;
-    if (!parts.length) return label + `<span style="opacity:0.4;">${scanning ? "scanning…" : "no loot data"}</span>`;
-    return label + parts.join("");
+    const tag = `<span title="${esc(title)}" style="opacity:0.45;font-size:8px;letter-spacing:.4px;text-transform:uppercase;">${esc(label)}${scanning ? " …" : ""}</span>`;
+    if (!parts.length) return tag + `<span style="opacity:0.4;">${scanning ? "scanning…" : "no loot"}</span>`;
+    return tag + parts.join("");
   }
 
   function ensureRow() {
@@ -180,43 +219,69 @@
     row = document.createElement("div");
     row.setAttribute(MARKER, "1");
     Object.assign(row.style, {
-      display: "flex", flexWrap: "wrap", alignItems: "center", gap: "11px",
-      flexBasis: "100%", width: "100%", // forces its own line regardless of the anchor's own flex row
-      padding: "3px 2px 4px", margin: "2px 0 0", fontFamily: "Saira, system-ui, sans-serif",
-      fontSize: "12px", color: "#eef0f4",
+      display: "flex", flexDirection: "column", alignItems: "center", gap: "2px",
+      flexBasis: "100%", width: "100%", // own line(s) below the anchor, spanning (and centered in) the
+      padding: "2px 2px", margin: "2px 0 0", fontFamily: "Saira, system-ui, sans-serif", // full action row
+      fontSize: "10px", color: "#eef0f4",
     });
     anchor.parentElement.insertBefore(row, anchor.nextSibling);
     return row;
   }
 
-  function paint(cheapest, scanning) {
+  function poolRowStyle() {
+    return `display:flex;flex-direction:row;flex-wrap:nowrap;align-items:center;justify-content:center;gap:8px;overflow-x:auto;scrollbar-width:none;max-width:100%;`;
+  }
+
+  function paint() {
     const row = ensureRow();
-    if (row) row.innerHTML = starsHTML(cheapest, scanning);
+    if (!row) return;
+    let html = `<div style="${poolRowStyle()}">` + poolLineHTML("Battle", "Cumulative across the whole battle", state.cheapestBattle || {}, state.scanning) + `</div>`;
+    if (state.roundId) {
+      html += `<div style="${poolRowStyle()}">` + poolLineHTML("Round", "Resets every round", state.cheapestRound || {}, state.scanning) + `</div>`;
+    }
+    row.innerHTML = html;
   }
 
   // ── state + lifecycle ────────────────────────────────────────────────────────────────────────────
-  const state = { battleId: null, cheapest: null, scannedAt: 0, scanning: false };
+  const state = {
+    battleId: null, roundId: null,
+    cheapestBattle: null, cheapestRound: null,
+    scannedAt: 0, scanning: false,
+  };
   let active = false, featureEnabled = false, storageListener = null;
   let observer = null, pollInterval = null, lastPath = null, scheduled = false;
 
   async function run(battleId) {
     if (state.scanning) return;
-    const fresh = state.battleId === battleId && state.cheapest && (Date.now() - state.scannedAt < CACHE_TTL_MS);
-    if (fresh) { paint(state.cheapest, false); return; }
+    const meta = await getBattleMeta(battleId);
+    if (battleId !== extractBattleId()) return; // navigated away while fetching meta
+    const roundId = meta.roundId;
+    const fresh = state.battleId === battleId && state.roundId === roundId &&
+      state.cheapestBattle && (Date.now() - state.scannedAt < CACHE_TTL_MS);
+    if (fresh) { paint(); return; }
     state.battleId = battleId;
-    state.cheapest = {};
+    state.roundId = roundId;
+    state.cheapestBattle = {};
+    state.cheapestRound = {};
     state.scanning = true;
-    paint(state.cheapest, true);
+    paint();
     try {
-      const cheapest = await scanThresholds(battleId, (c) => { if (battleId === state.battleId) paint(c, true); });
+      const jobs = [
+        scanPool({ battleId }, battleId, (c) => { if (battleId === state.battleId) { state.cheapestBattle = c; paint(); } }),
+      ];
+      if (roundId) {
+        jobs.push(scanPool({ roundId }, battleId, (c) => { if (battleId === state.battleId) { state.cheapestRound = c; paint(); } }));
+      }
+      const results = await Promise.all(jobs);
       if (battleId !== state.battleId) return; // navigated away mid-scan
-      state.cheapest = cheapest;
+      state.cheapestBattle = results[0];
+      state.cheapestRound = roundId ? results[1] : {};
       state.scannedAt = Date.now();
-      paint(cheapest, false);
     } catch (err) {
       console.warn("[WarEra Ops] loot thresholds scan failed:", err);
     } finally {
       state.scanning = false;
+      paint();
     }
   }
 
@@ -228,12 +293,12 @@
     const battleId = extractBattleId();
     if (!battleId) {
       document.querySelectorAll(`[${MARKER}]`).forEach((el) => el.remove());
-      if (state.battleId) { state.battleId = null; state.cheapest = null; }
+      if (state.battleId) { state.battleId = null; state.roundId = null; state.cheapestBattle = null; state.cheapestRound = null; }
       return;
     }
     if (battleId !== state.battleId) { run(battleId); return; }
     // same battle: React may have wiped our node — re-paint whatever we have (cached or scanning)
-    if (state.cheapest) paint(state.cheapest, state.scanning);
+    if (state.cheapestBattle) paint();
   }
 
   function scheduleInject() {
@@ -244,7 +309,9 @@
 
   function activate() {
     active = true;
-    state.battleId = null; state.cheapest = null; state.scannedAt = 0; state.scanning = false;
+    state.battleId = null; state.roundId = null;
+    state.cheapestBattle = null; state.cheapestRound = null;
+    state.scannedAt = 0; state.scanning = false;
 
     storageListener = (changes, areaName) => {
       if (areaName !== "local" || !(FEATURE_KEY in changes)) return;
@@ -274,7 +341,8 @@
     if (observer) { observer.disconnect(); observer = null; }
     if (pollInterval) { clearInterval(pollInterval); pollInterval = null; }
     document.querySelectorAll(`[${MARKER}]`).forEach((el) => el.remove());
-    state.battleId = null; state.cheapest = null; state.scanning = false;
+    state.battleId = null; state.roundId = null;
+    state.cheapestBattle = null; state.cheapestRound = null; state.scanning = false;
   }
 
   window.WarEraOps.registerFeature({ name: "lootThresholds", activate, deactivate });

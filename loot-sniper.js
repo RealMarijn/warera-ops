@@ -1,5 +1,6 @@
-// Feature: a floating "Loot sniper" panel. Pick one or more gear rarities and it lists the ongoing
-// battles where loot of those rarities is snipeable right now, cheapest (least damage needed) first.
+// Feature: a floating "Loot sniper" panel. Pick a gear rarity (exclusive, one at a time — no Common
+// chip, since loot never actually drops at that rarity) and it lists the ongoing battles where loot
+// of that rarity is snipeable right now, cheapest (least damage needed) first.
 //
 // It scans WarEra's OWN API directly, client-side — no backend involved — at the cost of only
 // covering the ~30-ish battles battle.getGroupedActiveBattles returns for the viewer, and of being
@@ -10,6 +11,11 @@
 // Whitelist-gated (popup toggle hidden until Discord login succeeds — see menu.js's authGatedEls),
 // same as this extension's other heavier/opt-in features — not because the scan itself needs a
 // WarEra login (it doesn't), but as a matter of access-control policy for this specific feature.
+//
+// Deliberately NOT wired through window.WarEraOps.registerFeature (see the bottom of this file) — that
+// would tie it to the "Extra stats" popup switch, the extension-wide master kill switch every other
+// feature cascades from. Loot sniper stays independent of that: gated only by its own FEATURE_KEY and
+// Discord login, so toggling "Extra stats" off doesn't quietly take it down too.
 //
 // How loot/sniping works (confirmed live): each battle has a merged damage ranking (both sides in one
 // list, value-descending). Every rank is pre-assigned a loot item (the ranking entry's `lootItem`),
@@ -35,6 +41,7 @@
   // no ranking paging), so this can run far more often and still feel properly live while you fight.
   const OWN_POSITION_REFRESH_MS = 20000;
   const META_TTL_MS = 600000;  // how long a battle's getById (country/round) stays cached
+  const POOL_CACHE_TTL_MS = REFRESH_MS; // how long a per-battle/pool ranking scan stays reusable across filter clicks
   const MAX_PAGES = 5;         // ranking pages (×100 ranks) per pool per battle — depth cap
   const CONCURRENCY = 4;       // battles scanned in parallel
 
@@ -100,6 +107,22 @@
 
   // ── battle meta (country + current round) cache ────────────────────────────
   const metaCache = new Map(); // battleId -> { at, roundId, att:{name,flag}, def:{name,flag} }
+
+  // "battleId:pool" -> { at, cheapest, capped, coveredDownTo }. coveredDownTo is the lowest rarity
+  // tier that scan was confirmed to resolve correctly (the minSel a past scanPool call used) — reused
+  // without re-paging as long as the NEW selection's rarity is >= coveredDownTo (same depth or
+  // shallower) and the entry isn't older than POOL_CACHE_TTL_MS. Switching to a rarity BELOW what's
+  // cached still needs a real (re)scan, since the old pass stopped before reaching that depth.
+  const poolCache = new Map();
+
+  // The active-battle-id list itself (battle.getGroupedActiveBattles) — one network round trip that
+  // used to happen on every single scan, including filter-click ones. Once per-battle ranking reads
+  // started being served from poolCache (see below), this one remaining uncached fetch became the
+  // entire ~2s delay a filter click felt, even though every battle it then looped over resolved
+  // instantly from cache. New battles appearing is rare enough second-to-second that a short TTL here
+  // costs nothing real — the periodic forced auto-refresh (REFRESH_MS) still re-fetches it for real.
+  const ACTIVE_BATTLES_TTL_MS = 20000;
+  let activeBattlesCache = { at: 0, ids: [] };
   async function getBattleMeta(battleId) {
     const hit = metaCache.get(battleId);
     if (hit && Date.now() - hit.at < META_TTL_MS) return hit;
@@ -119,7 +142,11 @@
   // ── scan one pool of one battle: cheapest (min value) entry per selected rarity ─────────────────
   // Returns { [rarity]: { value, code, rank } } plus `capped` (true if we hit MAX_PAGES before
   // dropping below the lowest selected rarity, so its figure is an approximate floor).
-  async function scanPool(rankIdParam, selected, minSel) {
+  // Always records every rarity it passes through (not just the one currently selected) — this is what
+  // lets scan() cache a pool's result and reuse it across filter clicks instead of re-paging the whole
+  // battle every time: a scan run for a shallow rarity (e.g. Mythic) still fully resolves every rarity
+  // ABOVE where it stopped, so switching the filter to any of those costs nothing extra later.
+  async function scanPool(rankIdParam, minSel) {
     const cheapest = {};
     let cursor, pages = 0, capped = false;
     while (pages < MAX_PAGES) {
@@ -138,7 +165,7 @@
         if (!rar) continue;
         lastRar = rar;
         // value-descending, so a later entry of the same rarity is always cheaper — keep overwriting
-        if (selected.has(rar)) cheapest[rar] = { value: it.value, code: it.lootItem.code, rank: it.rank };
+        cheapest[rar] = { value: it.value, code: it.lootItem.code, rank: it.rank };
       }
       if (!anyLoot) break;                       // past the end of the loot table
       if (lastRar != null && lastRar < minSel) break; // whole tail now below our lowest pick — done
@@ -228,16 +255,21 @@
     window.addEventListener("mouseup", () => { dragging = false; });
   }
 
+  // Common (r=1) has no chip — loot never drops at that rarity in practice, so filtering for it is
+  // pointless. Exclusive single-select (see the click handler below): clicking a chip shows ONLY that
+  // rarity, replacing whatever was selected before, rather than toggling it into a multi-select set.
   function rarityChipsHTML() {
-    return RARITY_NAMES.map((name, i) => {
-      const r = i + 1;
+    const out = [];
+    for (let r = 2; r <= 6; r++) {
+      const name = RARITY_NAMES[r - 1];
       const on = selectedRarities.has(r);
-      const col = RARITY_COLORS[i];
-      return `<span data-rarity="${r}" role="button" title="Toggle ${esc(name)}"
+      const col = RARITY_COLORS[r - 1];
+      out.push(`<span data-rarity="${r}" role="button" title="Show only ${esc(name)}"
         style="cursor:pointer;user-select:none;font-size:12.5px;font-weight:700;padding:4px 11px;border-radius:999px;
         border:1px solid ${col};color:${on ? "#0b0d0f" : col};background:${on ? col : "transparent"};
-        opacity:${on ? "1" : "0.75"};transition:all .1s;">${esc(name)}</span>`;
-    }).join("");
+        opacity:${on ? "1" : "0.75"};transition:all .1s;">${esc(name)}</span>`);
+    }
+    return out.join("");
   }
 
   function ensurePanel() {
@@ -274,12 +306,12 @@
     panel.querySelector("[data-close]").addEventListener("click", () => {
       browser.storage.local.set({ [FEATURE_KEY]: false });
     });
-    panel.querySelector("[data-refresh]").addEventListener("click", () => requestScan());
+    panel.querySelector("[data-refresh]").addEventListener("click", () => requestScan(true));
     panel.querySelector("[data-rarities]").addEventListener("click", (e) => {
       const chip = e.target.closest("[data-rarity]");
       if (!chip) return;
       const r = parseInt(chip.getAttribute("data-rarity"), 10);
-      if (selectedRarities.has(r)) selectedRarities.delete(r); else selectedRarities.add(r);
+      selectedRarities = new Set([r]); // exclusive — replaces the selection, doesn't add to it
       browser.storage.local.set({ [RARITIES_KEY]: [...selectedRarities] });
       refreshChips();
       requestScan();
@@ -374,7 +406,7 @@
     const panel = ensurePanel();
     const body = panel.querySelector("[data-body]");
     if (selectedRarities.size === 0) {
-      body.innerHTML = `<div style="opacity:0.6;padding:8px 2px;">Pick one or more rarities above to start sniping.</div>`;
+      body.innerHTML = `<div style="opacity:0.6;padding:8px 2px;">Pick a rarity above to start sniping.</div>`;
       return;
     }
     if (!rows.length) {
@@ -419,16 +451,19 @@
   let scanning = false;
   let scanSeq = 0;
   let pendingScan = false;
+  let pendingForceFresh = false;
 
   // Cancel whatever pass is running (via the seq check) and start fresh — used when the rarity
   // selection changes or the user hits ↻ mid-scan, so a stale pass never finishes over a new one.
-  function requestScan() {
+  // forceFresh=false (the common case — just switching the filter) lets scan() reuse poolCache instead
+  // of re-paging every battle; forceFresh=true (manual ↻, the periodic auto-refresh) always re-fetches.
+  function requestScan(forceFresh) {
     scanSeq++;
-    if (scanning) { pendingScan = true; return; }
-    scan();
+    if (scanning) { pendingScan = true; pendingForceFresh = pendingForceFresh || !!forceFresh; return; }
+    scan(!!forceFresh);
   }
 
-  async function scan() {
+  async function scan(forceFresh) {
     if (!eff()) return;
     if (selectedRarities.size === 0) { renderRows([], false); setStatus(""); return; }
     if (scanning) return;
@@ -440,10 +475,16 @@
     const rows = [];
     try {
       await ensureCountries();
-      const groups = await api("battle.getGroupedActiveBattles", {});
-      let ids = [];
-      for (const k in groups) if (Array.isArray(groups[k])) ids.push(...groups[k]);
-      ids = [...new Set(ids)];
+      let ids;
+      if (!forceFresh && Date.now() - activeBattlesCache.at < ACTIVE_BATTLES_TTL_MS) {
+        ids = activeBattlesCache.ids;
+      } else {
+        const groups = await api("battle.getGroupedActiveBattles", {});
+        ids = [];
+        for (const k in groups) if (Array.isArray(groups[k])) ids.push(...groups[k]);
+        ids = [...new Set(ids)];
+        activeBattlesCache = { at: Date.now(), ids };
+      }
       let done = 0;
       renderRows(rows, true);
       setStatus(`Scanning 0/${ids.length} battles…`);
@@ -455,16 +496,25 @@
         if (meta.roundId) pools.push({ pool: "round", idp: { roundId: meta.roundId } });
         for (const p of pools) {
           if (seq !== scanSeq) return;
-          const { cheapest, capped } = await scanPool(p.idp, selected, minSel);
+          const cacheKey = battleId + ":" + p.pool;
+          let entry = poolCache.get(cacheKey);
+          const canReuse = entry && !forceFresh && entry.coveredDownTo <= minSel &&
+            (Date.now() - entry.at < POOL_CACHE_TTL_MS);
+          if (!canReuse) {
+            const { cheapest, capped } = await scanPool(p.idp, minSel);
+            if (seq !== scanSeq) return;
+            entry = { at: Date.now(), cheapest, capped, coveredDownTo: minSel };
+            poolCache.set(cacheKey, entry);
+          }
           // the cheapest snipe among the selected rarities for this pool = lowest value found
           let best = null;
           for (const r of selected) {
-            const c = cheapest[r];
+            const c = entry.cheapest[r];
             if (c && (!best || c.value < best.value)) best = c;
           }
           if (best) {
             rows.push({ id: battleId, pool: p.pool, rid: p.pool === "round" ? meta.roundId : undefined,
-              dmg: best.value, code: best.code, capped, att: meta.att, def: meta.def });
+              dmg: best.value, code: best.code, capped: entry.capped, att: meta.att, def: meta.def });
           }
         }
         done++;
@@ -483,20 +533,19 @@
     } finally {
       scanning = false;
       setRefreshIcon(false);
-      if (pendingScan) { pendingScan = false; scan(); }
+      if (pendingScan) { pendingScan = false; const ff = pendingForceFresh; pendingForceFresh = false; scan(ff); }
     }
   }
 
   // ── lifecycle ────────────────────────────────────────────────────────────────
-  let active = false;
   let featureEnabled = false;
   let loggedIn = false; // Discord-login gate — see file-top comment
-  let selectedRarities = new Set([4, 5, 6]); // epic+ by default — cheap to scan, high-value loot
+  let selectedRarities = new Set([6]); // Mythic by default — exclusive single-select, cheapest to scan
   let storageListener = null;
   let refreshTimer = null;
   let ownPollTimer = null;
 
-  const eff = () => active && featureEnabled && loggedIn;
+  const eff = () => featureEnabled && loggedIn;
 
   async function refreshAuth() {
     try {
@@ -515,7 +564,7 @@
     if (eff()) {
       ensurePanel();
       refreshChips();
-      if (!refreshTimer) refreshTimer = setInterval(scan, REFRESH_MS);
+      if (!refreshTimer) refreshTimer = setInterval(() => scan(true), REFRESH_MS);
       if (!ownPollTimer) {
         ownPollTimer = setInterval(() => { if (lastRows.length) ensureOwnPositions(lastRows); }, OWN_POSITION_REFRESH_MS);
       }
@@ -530,7 +579,6 @@
   }
 
   function activate() {
-    active = true;
     window.addEventListener("message", onOwnMessage);
     storageListener = (changes, areaName) => {
       if (areaName !== "local") return;
@@ -551,16 +599,11 @@
     });
   }
 
-  function deactivate() {
-    active = false;
-    window.removeEventListener("message", onOwnMessage);
-    if (storageListener) { browser.storage.onChanged.removeListener(storageListener); storageListener = null; }
-    if (refreshTimer) { clearInterval(refreshTimer); refreshTimer = null; }
-    if (ownPollTimer) { clearInterval(ownPollTimer); ownPollTimer = null; }
-    scanSeq++;
-    ownByKey = {}; latestReqByKey = {}; lastRows = [];
-    removePanel();
-  }
-
-  window.WarEraOps.registerFeature({ name: "lootSniper", activate, deactivate });
+  // Deliberately NOT registered via window.WarEraOps.registerFeature — that ties a feature's
+  // activate()/deactivate() to the "Extra stats" popup switch (warera-ops-enabled), the extension-wide
+  // master kill switch every other feature cascades from. Loot sniper is meant to be independent of
+  // that: it's its own opt-in, whitelist-gated, heavier feature (see file-top comment), so it shouldn't
+  // silently stop working just because someone flips the general stats switch off. It activates once,
+  // unconditionally, on script load, and is gated only by its own FEATURE_KEY + Discord login.
+  activate();
 })();
