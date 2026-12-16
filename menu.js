@@ -13,7 +13,8 @@
 //   accountInventoryValueEnabled -> total inventory value on country/MU account pages (account-inventory-value.js)
 //   intelFeedEnabled      -> third-party intel feed notifications (intel-feed.js), whitelist-gated
 //   spendableRegenEnabled -> HP/Hunger "safe to spend before debuff ends" HUD label (hud-regen.js)
-//   lootSniperEnabled     -> floating "snipe loot by rarity, across active battles" panel (loot-sniper.js)
+//   lootSniperEnabled     -> floating "snipe loot by rarity, across active battles" panel (loot-sniper.js), whitelist-gated
+//   lootThresholdsEnabled -> in-battle per-rarity loot-threshold row (loot-thresholds.js)
 const toggles = [
   { el: document.getElementById("toggle-stats"), key: "warera-ops-enabled", defaultOn: true },
   { el: document.getElementById("toggle-dmg"), key: "wdlEnabled", defaultOn: true },
@@ -34,9 +35,10 @@ const toggles = [
   // Battle-view stat features (watched by their own feature scripts, e.g. battle-contracts.js).
   { el: document.getElementById("toggle-open-contracts"), key: "openContractsEnabled", defaultOn: true },
   { el: document.getElementById("toggle-battle-bonus"), key: "battleBonusEnabled", defaultOn: true },
-  // Off by default, opt-in — scans the game's own API client-side (no login), so NOT auth-gated.
+  // Off by default, opt-in — whitelist-gated (see authGatedEls below) as a matter of access-control
+  // policy, even though the scan itself needs no WarEra login.
   { el: document.getElementById("toggle-loot-sniper"), key: "lootSniperEnabled", defaultOn: false },
-  // Off by default, opt-in — pages the battle ranking per rarity (no login), so NOT auth-gated.
+  // Off by default, opt-in — pages the battle ranking per rarity (no login), NOT auth-gated.
   { el: document.getElementById("toggle-loot-thresholds"), key: "lootThresholdsEnabled", defaultOn: false },
   // Inventory/account page features (watched by their own feature scripts).
   { el: document.getElementById("toggle-inventory-export"), key: "inventoryExportEnabled", defaultOn: true },
@@ -93,11 +95,12 @@ const mapSubmenu = document.getElementById("map-submenu");
 const mapCountEl = document.getElementById("map-count");
 
 // Bases/bunkers/resistance/proxy/damage-bonuses all pull from the whitelist-gated backend
-// (every /api/ext/... endpoint requires it, no exceptions — see BACKEND_API.md), so their menu
-// rows only exist for logged-in (approved) users. Hidden until auth resolves, and not counted in
-// the "N on" pill while hidden.
+// (every /api/ext/... endpoint requires it, no exceptions — see BACKEND_API.md). Loot sniper is the
+// odd one out here — it never touches our backend at all, gated purely as an access-control policy
+// choice. Either way, their menu rows only exist for logged-in (approved) users — hidden until auth
+// resolves, and not counted in the "N on" pill while hidden.
 const authGatedEls = new Set(
-  ["showBasesEnabled", "showBunkersEnabled", "showResistanceEnabled", "showProxyEnabled", "battleBonusEnabled", "intelFeedEnabled"]
+  ["showBasesEnabled", "showBunkersEnabled", "showResistanceEnabled", "showProxyEnabled", "battleBonusEnabled", "intelFeedEnabled", "lootSniperEnabled"]
     .map((k) => toggles.find((t) => t.key === k)?.el).filter(Boolean),
 );
 const authGatedRows = [
@@ -107,6 +110,7 @@ const authGatedRows = [
   document.getElementById("row-proxy"),
   document.getElementById("row-battle-bonus"),
   document.getElementById("row-intel"),
+  document.getElementById("row-loot-sniper"),
 ].filter(Boolean);
 let authGated = true; // assume not-approved until WARERA_OPS_AUTH_STATUS says otherwise
 

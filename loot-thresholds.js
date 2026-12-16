@@ -1,33 +1,52 @@
-// Feature: on a battle page, injects one line right under the game's own "your damage this battle"
-// summary showing, PER gear rarity, the minimum damage needed to still snipe loot of that rarity in
-// this battle — as a coloured star per rarity + the damage, e.g. "★ 13k · ★ 212k · ★ 4.5M".
+// Feature: on a battle page, injects one line right under the game's own ATTACK/DEFEND button
+// showing, PER gear rarity, the minimum damage needed to still snipe loot of that rarity in this
+// battle — as a coloured star per rarity + the damage, e.g. "★ 13k · ★ 212k · ★ 4.5M".
 //
 // Why: the game only lets you eyeball loot thresholds by scrolling the ranking and mashing "load
 // more"; a competing tool showed only red/gold. This computes every rarity's cutoff for you at a
 // glance, so you can see exactly how much more to deal to grab e.g. some extra epic.
 //
-// How (confirmed live — see memory warera-loot-ranking-api): the battle's MERGED damage ranking
-// (both sides, value-descending) pre-assigns a loot item to every rank; rarity decreases with depth,
-// so the cheapest snipe for a rarity is the DEEPEST rank still holding it (= lowest `value`). We page
-// the battle-pool ranking (battleId, side:"merged") down, keeping the lowest value seen per rarity,
-// until the loot table ends. Scoped to the BATTLE pool because that's what the number we sit under is
-// (the game's summary shows battle-cumulative merged damage — confirmed it equals
+// Anchored on the ATTACK/DEFEND button rather than the player's own damage-stats row (which is what
+// this used to anchor on) — that row simply doesn't exist until the player's first hit, so the whole
+// feature silently never showed up for anyone who hadn't dealt damage yet in that battle. The button
+// is always present regardless.
+//
+// How (confirmed live): the battle's MERGED damage ranking (both sides, value-descending) pre-assigns
+// a loot item to every rank; rarity decreases with depth, so the cheapest snipe for a rarity is the
+// DEEPEST rank still holding it (= lowest `value`). We page the battle-pool ranking (battleId,
+// side:"merged") down, keeping the lowest value seen per rarity, until the loot table ends. Scoped to
+// the BATTLE pool because that's what the number we sit under is (the game's own summary shows
+// battle-cumulative merged damage — confirmed it equals
 // battleRanking.getUserRankingPosition{battleId,side:merged}.value).
 //
 // Cost: reaching the low rarities (blue/green) means paging deep (their cutoffs sit hundreds–thousands
 // of ranks down), so this is opt-in (default OFF), cached per battle, and renders progressively
 // (red/gold/purple resolve in the first pages, blue/green fill in as it goes). Game API only — no login.
+//
+// Pagination (confirmed live against the real API, see scanThresholds/forgeCursor below):
+//   - `limit` is hard-capped server-side at 100 ("Number must be less than or equal to 100") — a
+//     bigger page size isn't possible, so 100/page (same as this site's own backend scan) is already
+//     the best available.
+//   - The ranking's own `nextCursor` is a self-describing, FORGEABLE token: decoding one shows it's
+//     just `[{"t":"num","v":<rank>},{"t":"str","v":"<last _id>"}]`, base64url-encoded. Handing the API
+//     a cursor with a RANK WE PICK OURSELVES (not one echoed back from a previous page) plus an
+//     all-zero dummy _id still returns the correct page starting at that rank — an all-zero ObjectId
+//     sorts before every real one, so the ranking's own tie-break logic ends up including the real
+//     document at that rank anyway. That means every page past the first can be fetched directly,
+//     in parallel, instead of walked one at a time — the first page's own `itemCount` field already
+//     tells us the ranking's total size, so every remaining page's starting rank is known upfront.
 (function () {
   const FEATURE_KEY = "lootThresholdsEnabled";
   const MARKER = "data-warera-ops-loot-thresholds";
-  const MAX_PAGES = 40;        // safety cap (×100 ranks) — loot tables in huge battles run very deep
+  const MAX_PAGES = 100;       // safety cap (×100 ranks) — matches the backend's own loot.py scan depth
+  const PAGE_CONCURRENCY = 6;  // parallel ranking-page fetches once we know how many pages exist
   const CACHE_TTL_MS = 300000; // re-scan a battle at most this often; thresholds drift slowly
 
-  // Stable WarEra SVG glyph prefixes used to anchor on the player's own battle-summary row (hits +
-  // damage + money together) rather than any hashed class — see CLAUDE.md's anchoring note.
-  const DMG_GLYPH = "M6.23316 8.59556";   // flame = damage
-  const MONEY_GLYPH = "M12 5C7.031 5";    // coin = money
-  const HITS_GLYPH = "M10.76,8.69";       // the hit-count icon
+  // Anchor: the game's own literal `id="attacker-hit-button"` / `id="defender-hit-button"` — the big
+  // ATTACK/DEFEND button, a real (non-hashed) DOM id, confirmed present on a battle page the viewer
+  // can act in. Replaces the old anchor (the player's own damage-stats row, found via its SVG glyphs)
+  // which simply doesn't exist until the player's first hit — exactly the reported bug ("works fine
+  // once you've dealt damage, never shows up before that").
 
   const WEAPON_RARITY = { knife: 1, gun: 2, rifle: 3, sniper: 4, tank: 5, jet: 6 };
   const RARITY_NAMES = ["Common", "Uncommon", "Rare", "Epic", "Legendary", "Mythic"];
@@ -56,46 +75,81 @@
     return m ? m[1] : null;
   }
 
-  // ── anchor: the player's own battle-summary row (the one with hits + damage + money clusters) ────
-  function findSummaryRow() {
-    const flames = Array.from(document.querySelectorAll("svg path"))
-      .filter((p) => (p.getAttribute("d") || "").startsWith(DMG_GLYPH));
-    for (const flame of flames) {
-      let el = flame.parentElement;
-      for (let i = 0; i < 6 && el; i++, el = el.parentElement) {
-        const hasMoney = el.querySelector("svg path[d^='M12 5C7.031 5']");
-        const hasHits = el.querySelector("svg path[d^='M10.76,8.69']");
-        if (hasMoney && hasHits) return el; // tightest ancestor holding all three = the summary row
-      }
+  // ── anchor: the game's own ATTACK/DEFEND button (id="attacker-hit-button" / "defender-hit-button")
+  function findAnchor() {
+    const btn = document.getElementById("attacker-hit-button") || document.getElementById("defender-hit-button");
+    if (!btn) return null;
+    // One level up — the button's own immediate wrapper, not the page's broader battle layout. Our
+    // row is inserted as a sibling of this wrapper and forced onto its own line (flexBasis/width:
+    // 100%, see ensureRow) so it doesn't depend on exactly what flex row the button happens to sit in.
+    return btn.parentElement;
+  }
+
+  // A forged ranking-page cursor for a rank we pick ourselves — see the file-top comment for why this
+  // is safe (confirmed live): the real cursor shape is just [{"t":"num","v":rank},{"t":"str","v":id}],
+  // base64url-encoded with a "v2." prefix, and an all-zero dummy id still resolves to the real
+  // document at that rank. Lets every page past the first be requested directly, in parallel, rather
+  // than walked one at a time.
+  function forgeCursor(rank) {
+    const json = JSON.stringify([{ t: "num", v: rank }, { t: "str", v: "000000000000000000000000" }]);
+    const b64 = btoa(json).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    return "v2." + b64;
+  }
+
+  function mergeCheapest(cheapest, items) {
+    for (const it of items) {
+      if (!it.lootItem) continue;
+      const r = itemRarity(it.lootItem.code);
+      if (r) cheapest[r] = { value: it.value, code: it.lootItem.code }; // descending → deepest wins
     }
-    return null;
+  }
+
+  // Bounded-concurrency map — same small throttle pattern used elsewhere in this project (e.g.
+  // loot-sniper.js's forEachThrottled) for fanning out several requests without hammering the API.
+  async function forEachLimit(items, limit, worker) {
+    let i = 0;
+    const runners = new Array(Math.min(limit, items.length)).fill(0).map(async () => {
+      while (i < items.length) {
+        const idx = i++;
+        try { await worker(items[idx]); } catch (_) {}
+      }
+    });
+    await Promise.all(runners);
   }
 
   // ── scan: lowest (deepest) loot value per rarity in the battle pool ──────────────────────────────
+  // Page 1 is fetched alone (no cursor) since it's the only way to learn the ranking's total size
+  // (`itemCount`) — every remaining page's starting rank is then already known, so they're all fetched
+  // AT ONCE via forged cursors (bounded by PAGE_CONCURRENCY) instead of one round trip at a time. This
+  // also reads to the ranking's true end rather than stopping at the first loot-free page — a tier
+  // isn't guaranteed to be one neat contiguous band of ranks, so an early stop risked missing a
+  // cheaper instance of a rarity that reappeared deeper down.
   async function scanThresholds(battleId, onProgress) {
     const cheapest = {}; // rarity -> { value, code }
-    let cursor, pages = 0;
-    while (pages < MAX_PAGES) {
-      pages++;
-      if (battleId !== state.battleId) return cheapest; // navigated away — bail
-      const input = { battleId, side: "merged", type: "user", dataType: "damage", limit: 100 };
-      if (cursor) input.cursor = cursor;
-      let d;
-      try { d = await api("battleRanking.getRanking", input); } catch (_) { break; }
-      const items = (d && d.items) || [];
-      if (!items.length) break;
-      let anyLoot = false;
-      for (const it of items) {
-        if (!it.lootItem) continue;
-        anyLoot = true;
-        const r = itemRarity(it.lootItem.code);
-        if (r) cheapest[r] = { value: it.value, code: it.lootItem.code }; // descending → keep overwriting
-      }
-      if (onProgress) onProgress(cheapest, false);
-      if (!anyLoot) break;                 // past the end of the loot table
-      cursor = d && d.nextCursor;
-      if (!cursor) break;
-    }
+    let first;
+    try { first = await api("battleRanking.getRanking", { battleId, side: "merged", type: "user", dataType: "damage", limit: 100 }); }
+    catch (_) { return cheapest; }
+    if (battleId !== state.battleId) return cheapest; // navigated away — bail
+    const firstItems = (first && first.items) || [];
+    mergeCheapest(cheapest, firstItems);
+    if (onProgress) onProgress(cheapest, false);
+
+    const itemCount = (first && first.itemCount) || firstItems.length;
+    if (itemCount <= firstItems.length) return cheapest; // everything fit on page 1
+
+    const totalPages = Math.min(MAX_PAGES, Math.ceil(itemCount / 100));
+    const pageStarts = [];
+    for (let p = 1; p < totalPages; p++) pageStarts.push(p * 100);
+
+    await forEachLimit(pageStarts, PAGE_CONCURRENCY, async (startRank) => {
+      if (battleId !== state.battleId) return; // navigated away mid-scan
+      const input = { battleId, side: "merged", type: "user", dataType: "damage", limit: 100, cursor: forgeCursor(startRank) };
+      let page;
+      try { page = await api("battleRanking.getRanking", input); } catch (_) { return; }
+      if (battleId !== state.battleId) return;
+      mergeCheapest(cheapest, (page && page.items) || []);
+      if (onProgress) onProgress(cheapest, true);
+    });
     return cheapest;
   }
 
@@ -121,21 +175,17 @@
   function ensureRow() {
     let row = document.querySelector(`[${MARKER}]`);
     if (row && row.isConnected) return row;
-    const summary = findSummaryRow();
-    if (!summary) return null;
+    const anchor = findAnchor();
+    if (!anchor || !anchor.parentElement) return null;
     row = document.createElement("div");
     row.setAttribute(MARKER, "1");
     Object.assign(row.style, {
       display: "flex", flexWrap: "wrap", alignItems: "center", gap: "11px",
+      flexBasis: "100%", width: "100%", // forces its own line regardless of the anchor's own flex row
       padding: "3px 2px 4px", margin: "2px 0 0", fontFamily: "Saira, system-ui, sans-serif",
       fontSize: "12px", color: "#eef0f4",
     });
-    // Insert between the summary block and whatever follows it (the loadout) so it reads as sitting
-    // directly under the damage number. Fall back to right after the summary row itself.
-    const wrapper = summary.parentElement;
-    const stack = wrapper && wrapper.parentElement;
-    if (stack && wrapper) stack.insertBefore(row, wrapper.nextSibling);
-    else summary.parentElement.insertBefore(row, summary.nextSibling);
+    anchor.parentElement.insertBefore(row, anchor.nextSibling);
     return row;
   }
 

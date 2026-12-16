@@ -46,7 +46,8 @@ A browser extension (Firefox and Chrome, Manifest V3) that adds extra stats, a l
 - **LIVE Damage tracker** — floating window(s) with real-time damage-flow lines per battle, colour-coded and sized by country, plus a K/min timeline. Pick any active battle from a searchable dropdown; open several windows to watch multiple battles at once.
 - **Country/MU damage** — a companion window that tracks one country's/MU's damage across every active battle it's involved in, including via allies/mercenaries — Total or Now (since last reset), colour-split by attacker/defender ratio, plus its own timeline.
 - **Damage bonuses** — a "Bonuses" button beside each side's own bonus number, showing the Citizens/Allies/Pact/Other breakdown on hover.
-- **Loot sniper** (off by default — opt-in) — a floating panel: pick one or more gear rarities and it lists the ongoing battles where loot of those rarities is snipeable right now, cheapest (least damage needed) first, split into per-round and per-battle reward pools. Rows turn green once you've already dealt enough damage to qualify, and are clickable to jump straight to that battle. Scans WarEra's own API client-side, so no login is needed.
+- **Loot sniper** (off by default — opt-in, whitelist-gated) — a floating panel: pick one or more gear rarities and it lists the ongoing battles where loot of those rarities is snipeable right now, cheapest (least damage needed) first, split into per-round and per-battle reward pools. Rows turn green once you've already dealt enough damage to qualify, and are clickable to jump straight to that battle. Scans WarEra's own API client-side — no backend — but gated behind Discord login as a matter of access policy.
+- **Loot thresholds** (off by default — opt-in) — on a battle page, shows the minimum damage needed per gear rarity to still snipe that item, right in the battle's own UI. No login needed.
 
 ### Map
 

@@ -1,11 +1,15 @@
 // Feature: a floating "Loot sniper" panel. Pick one or more gear rarities and it lists the ongoing
 // battles where loot of those rarities is snipeable right now, cheapest (least damage needed) first.
 //
-// It scans WarEra's OWN API directly, client-side, so it needs no login and no backend — at the cost
-// of only covering the ~30-ish battles battle.getGroupedActiveBattles returns for the viewer, and of
-// being heavier (one battle.getById + paged ranking reads per battle). That trade-off is deliberate:
-// full per-rarity loot data (which battle isn't available from a game-wide backend scan) in exchange
-// for viewer-scoped coverage and more API calls.
+// It scans WarEra's OWN API directly, client-side — no backend involved — at the cost of only
+// covering the ~30-ish battles battle.getGroupedActiveBattles returns for the viewer, and of being
+// heavier (one battle.getById + paged ranking reads per battle). That trade-off is deliberate: full
+// per-rarity loot data (which battle isn't available from a game-wide backend scan) in exchange for
+// viewer-scoped coverage and more API calls.
+//
+// Whitelist-gated (popup toggle hidden until Discord login succeeds — see menu.js's authGatedEls),
+// same as this extension's other heavier/opt-in features — not because the scan itself needs a
+// WarEra login (it doesn't), but as a matter of access-control policy for this specific feature.
 //
 // How loot/sniping works (confirmed live): each battle has a merged damage ranking (both sides in one
 // list, value-descending). Every rank is pre-assigned a loot item (the ranking entry's `lootItem`),
@@ -26,6 +30,10 @@
   const RARITIES_KEY = "lootSniperRarities";
   const PANEL_ID = "warera-ops-loot-sniper-panel";
   const REFRESH_MS = 180000;   // auto-refresh cadence while open (manual ↻ always available)
+  // How often the "do I already qualify" own-damage column re-checks, independent of the much
+  // heavier full rescan above — a plain re-ask for rows already on screen (no battle re-discovery,
+  // no ranking paging), so this can run far more often and still feel properly live while you fight.
+  const OWN_POSITION_REFRESH_MS = 20000;
   const META_TTL_MS = 600000;  // how long a battle's getById (country/round) stays cached
   const MAX_PAGES = 5;         // ranking pages (×100 ranks) per pool per battle — depth cap
   const CONCURRENCY = 4;       // battles scanned in parallel
@@ -154,20 +162,14 @@
   }
 
   // ── panel ──────────────────────────────────────────────────────────────────
+  // Shared opaque "in-game window" look (see common.js's PANEL_STYLE) — same as cheap-loot.js's old
+  // panel, the damage tracker, and sr-overlay.js use, for consistency across every panel this
+  // extension draws. This used to have its own bespoke translucent/blurred "frosted glass" look;
+  // dropped in favor of matching WarEra's own floating windows (less rounded, opaque, not see-through).
   const PS = (window.WarEraOps && window.WarEraOps.PANEL_STYLE) || {
-    font: "\"Saira\", system-ui, sans-serif",
-  };
-  // This panel gets a translucent frosted-glass look (requested) rather than the shared opaque
-  // PANEL_STYLE every other panel uses.
-  const GLASS = {
-    radius: "14px",
-    bg: "rgba(18,20,26,0.62)",
-    headerBg: "rgba(12,14,19,0.55)",
-    border: "1px solid rgba(255,255,255,0.10)",
-    accent: "rgba(214,140,80,0.5)",
-    shadow: "0 16px 44px rgba(0,0,0,0.55)",
-    blur: "blur(20px) saturate(140%)",
-    font: PS.font || "\"Saira\", system-ui, sans-serif",
+    radius: "4px", background: "rgba(16,17,20,0.98)", border: "1px solid rgba(255,255,255,0.14)",
+    headerBackground: "rgba(8,9,11,0.98)", headerBorderBottom: "1px solid rgba(214,140,80,0.4)",
+    shadow: "0 6px 20px rgba(0,0,0,0.6)", font: "\"Saira\", system-ui, sans-serif",
   };
   const QUAL_GREEN = "#3bb273"; // WarEra's own loot/uncommon green — "you already qualify here"
 
@@ -175,15 +177,15 @@
     #${PANEL_ID} .ls-table { width:100%; border-collapse:separate; border-spacing:0 5px; font-size:12.5px; }
     #${PANEL_ID} .ls-table thead th { position:sticky; top:0; z-index:1; padding:3px 8px 6px; font-weight:600;
       font-size:9px; letter-spacing:.4px; text-transform:uppercase; color:rgba(238,240,244,0.42); text-align:left;
-      background:rgba(16,18,23,0.92); }
+      background:rgba(8,9,11,0.98); }
     #${PANEL_ID} .ls-table th.r, #${PANEL_ID} .ls-table td.r { text-align:right; }
     #${PANEL_ID} .ls-row { cursor:pointer; }
     #${PANEL_ID} .ls-row > td { background:rgba(255,255,255,0.045); border-top:1px solid rgba(255,255,255,0.06);
       border-bottom:1px solid rgba(255,255,255,0.06); padding:8px 9px; vertical-align:middle; white-space:nowrap; }
     #${PANEL_ID} .ls-row > td:first-child { border-left:1px solid rgba(255,255,255,0.06);
-      border-top-left-radius:9px; border-bottom-left-radius:9px; padding-left:9px; white-space:normal; }
+      border-top-left-radius:4px; border-bottom-left-radius:4px; padding-left:9px; white-space:normal; }
     #${PANEL_ID} .ls-row > td:last-child { border-right:1px solid rgba(255,255,255,0.06);
-      border-top-right-radius:9px; border-bottom-right-radius:9px; }
+      border-top-right-radius:4px; border-bottom-right-radius:4px; }
     #${PANEL_ID} .ls-row:hover > td { background:rgba(255,255,255,0.09); }
     #${PANEL_ID} .ls-row.qual > td { background:rgba(59,178,115,0.15); border-color:rgba(59,178,115,0.28); }
     #${PANEL_ID} .ls-row.qual:hover > td { background:rgba(59,178,115,0.24); }
@@ -247,13 +249,13 @@
     Object.assign(panel.style, {
       position: "fixed", top: "80px", right: "16px", width: "580px", maxHeight: "70vh",
       display: "flex", flexDirection: "column",
-      background: GLASS.bg, border: GLASS.border, borderRadius: GLASS.radius,
-      boxShadow: GLASS.shadow, color: "#eef0f4", font: `12px/1.4 ${GLASS.font}`,
-      backdropFilter: GLASS.blur, WebkitBackdropFilter: GLASS.blur, overflow: "hidden",
+      background: PS.background, border: PS.border, borderRadius: PS.radius,
+      boxShadow: PS.shadow, color: "#eef0f4", font: `12px/1.4 ${PS.font}`,
+      overflow: "hidden",
     });
     panel.innerHTML = `
       <div data-drag-handle style="display:flex;align-items:center;justify-content:space-between;
-        padding:9px 12px;background:${GLASS.headerBg};border-bottom:1px solid ${GLASS.accent};cursor:move;
+        padding:9px 12px;background:${PS.headerBackground};border-bottom:${PS.headerBorderBottom};cursor:move;
         font-weight:700;font-size:13px;letter-spacing:.2px;flex:0 0 auto;">
         <span>Loot sniper</span>
         <span style="display:flex;align-items:center;gap:12px;">
@@ -488,21 +490,40 @@
   // ── lifecycle ────────────────────────────────────────────────────────────────
   let active = false;
   let featureEnabled = false;
+  let loggedIn = false; // Discord-login gate — see file-top comment
   let selectedRarities = new Set([4, 5, 6]); // epic+ by default — cheap to scan, high-value loot
   let storageListener = null;
   let refreshTimer = null;
+  let ownPollTimer = null;
 
-  const eff = () => active && featureEnabled;
+  const eff = () => active && featureEnabled && loggedIn;
+
+  async function refreshAuth() {
+    try {
+      const status = await browser.runtime.sendMessage({ type: "WARERA_OPS_AUTH_STATUS" });
+      setLoggedIn(!!status?.loggedIn);
+    } catch (_) { setLoggedIn(false); }
+  }
+
+  function setLoggedIn(v) {
+    if (loggedIn === v) return;
+    loggedIn = v;
+    schedulePolling();
+  }
 
   function schedulePolling() {
     if (eff()) {
       ensurePanel();
       refreshChips();
       if (!refreshTimer) refreshTimer = setInterval(scan, REFRESH_MS);
+      if (!ownPollTimer) {
+        ownPollTimer = setInterval(() => { if (lastRows.length) ensureOwnPositions(lastRows); }, OWN_POSITION_REFRESH_MS);
+      }
       scan();
     } else {
       removePanel();
       if (refreshTimer) { clearInterval(refreshTimer); refreshTimer = null; }
+      if (ownPollTimer) { clearInterval(ownPollTimer); ownPollTimer = null; }
       scanSeq++; // cancel any in-flight scan
       ownByKey = {}; latestReqByKey = {}; lastRows = [];
     }
@@ -518,12 +539,15 @@
         const v = changes[RARITIES_KEY].newValue;
         if (Array.isArray(v)) selectedRarities = new Set(v);
       }
+      // Login/logout lands as token changes in storage (background.js owns these); runtime
+      // broadcasts don't reach content scripts, so this is how we notice (see cheap-loot.js).
+      if ("wopsRefreshToken" in changes || "wopsAccessToken" in changes) refreshAuth();
     };
     browser.storage.onChanged.addListener(storageListener);
     browser.storage.local.get([FEATURE_KEY, RARITIES_KEY]).then((v) => {
       featureEnabled = v[FEATURE_KEY] === true; // default off (opt-in, heavier scan)
       if (Array.isArray(v[RARITIES_KEY])) selectedRarities = new Set(v[RARITIES_KEY]);
-      schedulePolling();
+      refreshAuth().then(schedulePolling);
     });
   }
 
@@ -532,6 +556,7 @@
     window.removeEventListener("message", onOwnMessage);
     if (storageListener) { browser.storage.onChanged.removeListener(storageListener); storageListener = null; }
     if (refreshTimer) { clearInterval(refreshTimer); refreshTimer = null; }
+    if (ownPollTimer) { clearInterval(ownPollTimer); ownPollTimer = null; }
     scanSeq++;
     ownByKey = {}; latestReqByKey = {}; lastRows = [];
     removePanel();
