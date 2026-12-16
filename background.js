@@ -157,10 +157,29 @@ async function getValidAccessToken() {
   return refreshInFlight;
 }
 
+// Whitelist-gated features whose popup toggle should default ON the first time someone actually
+// becomes whitelisted — rather than leaving them opt-in-forever behind a switch nobody knows to
+// flip. Only applies to a key that has literally never been touched (undefined in storage); once a
+// user has made any explicit choice — on or off — this never overrides it again. Called once per
+// successful NEW pairing (not on routine token refresh), so it fires exactly once per account.
+const PREMIUM_DEFAULT_ON_KEYS = ["lootSniperEnabled", "lootThresholdsEnabled"];
+async function enableDefaultsOnFirstLogin() {
+  const stored = await browser.storage.local.get(PREMIUM_DEFAULT_ON_KEYS);
+  const toSet = {};
+  for (const key of PREMIUM_DEFAULT_ON_KEYS) if (stored[key] === undefined) toSet[key] = true;
+  if (Object.keys(toSet).length) await browser.storage.local.set(toSet);
+}
+
 async function getAuthStatus() {
   const token = await getValidAccessToken();
   if (!token) return { loggedIn: false };
   const auth = await getStoredAuth();
+  // Also applied here, not just right after a fresh pairing — so anyone already logged in from
+  // before PREMIUM_DEFAULT_ON_KEYS existed gets the same one-time default, the first time any
+  // content script's auth check runs after updating, without needing to log out and back in.
+  // enableDefaultsOnFirstLogin() only ever writes a key that's still genuinely untouched, so this
+  // being called often (every poller's auth check) is harmless — it's a no-op once applied.
+  await enableDefaultsOnFirstLogin();
   return { loggedIn: true, username: auth.user?.username || null };
 }
 
@@ -234,6 +253,7 @@ async function pollAfterTabOpen(code) {
         refresh_token: data.refresh_token,
         user: data.user,
       });
+      await enableDefaultsOnFirstLogin();
       broadcastAuthChanged();
       return { ok: true, user: data.user };
     }

@@ -411,13 +411,24 @@
               </label>
             </div>
 
-            <div class="row" id="row-cheap-loot" hidden>
+            <div class="row" id="row-loot-sniper" hidden>
               <span class="label">
-                <span>Cheap Loot Finder</span>
-                <small>A floating panel listing the cheapest loot available right now, across every currently active battle in the game — not just the ones you're already involved in. Rows turn green once you've already dealt enough damage to qualify. Whitelist-only (see Discord login above).</small>
+                <span>Loot sniper</span>
+                <small>Pick gear rarities and see which ongoing battles have that loot snipeable right now, cheapest (least damage) first. Scans the game directly — heavier, so it's opt-in. Whitelist-only (see Discord login above).</small>
               </span>
               <label class="switch">
-                <input type="checkbox" id="toggle-cheap-loot" />
+                <input type="checkbox" id="toggle-loot-sniper" />
+                <span class="slider"></span>
+              </label>
+            </div>
+
+            <div class="row">
+              <span class="label">
+                <span>Loot thresholds</span>
+                <small>On a battle page, shows under your own damage the minimum DMG needed per gear rarity (a coloured star each) to still snipe that loot. Pages the ranking for you — heavier, so it's opt-in. No login needed.</small>
+              </span>
+              <label class="switch">
+                <input type="checkbox" id="toggle-loot-thresholds" />
                 <span class="slider"></span>
               </label>
             </div>
