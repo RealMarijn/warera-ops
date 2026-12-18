@@ -27,7 +27,13 @@
 //
 // Cost control: the ranking API caps `limit` at 100/page, so we page top-down and STOP as soon as we
 // drop below the lowest selected rarity (its band is a contiguous block up top) or hit MAX_PAGES —
-// selecting only high rarities is cheap (1-2 pages), low rarities are capped and marked approximate.
+// selecting only high rarities is cheap (1-2 pages), low rarities (and "All") are marked approximate
+// (≥) once capped. MAX_PAGES itself needs to be genuinely deep, though: a rarity's band can be far
+// longer than it looks — confirmed live on a real battle where Uncommon alone spanned ranks ~300 to
+// ~640, the very end of a 640-entry ranking — so a cap of only 500 ranks (the old MAX_PAGES=5) still
+// correctly marked its result "≥" approximate, but that approximation was 20x off the real value,
+// which isn't a useful "close enough". 100 pages (10,000 ranks) matches loot-thresholds.js and the
+// backend's own loot.py scan depth.
 // battle.getById results are cached (country + round change slowly). Scans are throttled and render
 // progressively. Nothing runs unless the panel is open AND at least one rarity is selected.
 (function () {
@@ -42,7 +48,7 @@
   const OWN_POSITION_REFRESH_MS = 20000;
   const META_TTL_MS = 600000;  // how long a battle's getById (country/round) stays cached
   const POOL_CACHE_TTL_MS = REFRESH_MS; // how long a per-battle/pool ranking scan stays reusable across filter clicks
-  const MAX_PAGES = 5;         // ranking pages (×100 ranks) per pool per battle — depth cap
+  const MAX_PAGES = 100;       // ranking pages (×100 ranks) per pool per battle — depth cap, see file-top comment
   const CONCURRENCY = 4;       // battles scanned in parallel
 
   // ── rarity model (WarEra's own rarity names/colors; equipment code = base slot + tier digit 1-6,
@@ -132,6 +138,13 @@
     const meta = {
       at: Date.now(),
       roundId: b && b.currentRound,
+      // Tournament battles (b.type === "tournament") are fought between the two tournament's own
+      // pre-assigned teams only — you can't join one just by belonging to a country, the way you can
+      // any regular war battle, so a loot snipe shown there is one the viewer can never actually act
+      // on unless it happens to be their own tournament. Confirmed live: battle.getById on one has no
+      // attacker/defender.country at all (sides are tournamentTeam/mu instead — hence the "? vs ?"
+      // rows). Flagged here so scan() can skip them outright.
+      tournament: !!(b && b.type === "tournament"),
       att: { name: att.name, flag: att.code },
       def: { name: def.name, flag: def.code },
     };
@@ -558,6 +571,7 @@
         if (seq !== scanSeq) return; // selection changed / rescan started — abandon this pass
         let meta;
         try { meta = await getBattleMeta(battleId); } catch (_) { done++; return; }
+        if (meta.tournament) { done++; return; } // no country to belong to — never snipeable, skip entirely
         const pools = [{ pool: "battle", idp: { battleId } }];
         if (meta.roundId) pools.push({ pool: "round", idp: { roundId: meta.roundId } });
         for (const p of pools) {

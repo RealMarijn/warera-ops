@@ -113,11 +113,21 @@
     return "v2." + b64;
   }
 
+  // "descending → deepest wins" is only true WITHIN a single page's own item order (shallow to deep).
+  // Pages are fetched in PARALLEL (forged cursors, bounded by PAGE_CONCURRENCY — see scanPool below)
+  // and merged in whatever order they happen to resolve, not rank order — a shallower page completing
+  // AFTER a deeper one used to silently overwrite the correct (cheaper) deep value with a more
+  // expensive shallow one. Confirmed live: a battle whose true cheapest Uncommon was ~84 damage (near
+  // the very end of a 640-entry ranking) was reported as 7.1k — a mid-ranking value from a page that
+  // simply finished resolving last. Comparing against whatever's already recorded, instead of blindly
+  // overwriting, makes the result correct regardless of completion order.
   function mergeCheapest(cheapest, items) {
     for (const it of items) {
       if (!it.lootItem) continue;
       const r = itemRarity(it.lootItem.code);
-      if (r) cheapest[r] = { value: it.value, code: it.lootItem.code }; // descending → deepest wins
+      if (!r) continue;
+      const existing = cheapest[r];
+      if (!existing || it.value < existing.value) cheapest[r] = { value: it.value, code: it.lootItem.code };
     }
   }
 
