@@ -4,10 +4,8 @@
 // it: like the country page's tax/proxy tiles, it's always attempted and just doesn't appear for
 // a logged-out/non-whitelisted user or a user with no damage yet today.
 (function () {
-  const RANK_HREF_PREFIX = "/rankings?rank=";
   const MARKER_ATTR = "data-warera-ops-tile";
-  const PREFERRED_TEMPLATE_HREF = `${RANK_HREF_PREFIX}userWealth`;
-  const BADGE_BASE_CLASSES = ["chnava4", "chnavau"]; // shared by every tile's rank badge, unlike the tier-color class
+  const CARD_HEADER_TEXT = "Rankings";
 
   const ICONS = {
     userEliteCasesOpened: `<path d="M3 7l9-4 9 4-9 4-9-4z"></path><path d="M3 7v10l9 4 9-4V7"></path><path d="M12 11v10"></path><path d="M12 2.5l1.2 2.4 2.6.4-1.9 1.9.5 2.6-2.4-1.3-2.4 1.3.5-2.6-1.9-1.9 2.6-.4z" fill="currentColor" stroke="none"></path>`,
@@ -246,78 +244,76 @@
     return value.toLocaleString("en-US");
   }
 
-  // Classes shared by every element in `elements` (their common styling), so that whatever's
-  // left per-element is just its accent-color classes.
-  function commonClasses(elements) {
-    if (elements.length === 0) return new Set();
-    let base = new Set(elements[0].classList);
-    for (let i = 1; i < elements.length; i++) {
-      const cur = elements[i].classList;
-      base = new Set([...base].filter((c) => cur.contains(c)));
+  // WarEra changed this grid's tile markup twice now: from <a href="/rankings?rank=X"> with a
+  // fixed 2-children shape (content + rank badge), to mostly plain, non-anchor <div>s with a
+  // variable 1-3 children shape (a sparkline-chart div got added, present only on tiles with
+  // history). href-based lookup and fixed-position child indexing are both gone for good, so
+  // every tile/grid lookup below is structural: a tile's one stable substructure is a content div
+  // whose own first child is the label <span> and second child is the value-wrapper <div>.
+  function findContentDiv(tile) {
+    for (const child of tile.children) {
+      if (
+        child.tagName === "DIV" &&
+        child.children.length >= 2 &&
+        child.children[0].tagName === "SPAN" &&
+        child.children[1].tagName === "DIV"
+      ) {
+        return child;
+      }
     }
-    return base;
+    return null;
   }
 
-  function variantClasses(el, base) {
-    return Array.from(el.classList).filter((c) => !base.has(c));
+  // The rank badge (if any) is the tile child containing a `chnava*`-classed element — that part
+  // of the structure hasn't changed, just which position it sits at.
+  function findBadgeOuter(tile) {
+    return Array.from(tile.children).find((c) => c.querySelector?.('[class*="chnava"]')) || null;
   }
 
-  function swapVariant(el, base, nextVariant) {
-    for (const c of variantClasses(el, base)) el.classList.remove(c);
-    for (const c of nextVariant) el.classList.add(c);
+  // Whatever's left once content/badge are accounted for is the sparkline chart div, if present.
+  function findSparklineDiv(tile, contentDiv, badgeOuter) {
+    return Array.from(tile.children).find((c) => c !== contentDiv && c !== badgeOuter) || null;
   }
 
-  // WarEra colors (and icons, for the rank badge) every tile purely by its tier — diamond,
-  // platinum, gold, etc. Read that mapping straight off whichever real tiles are on the page
-  // right now, matched against the rankings we just fetched for the SAME page load, so the two
-  // can't drift out of sync with each other.
-  function buildTierPalette(tiles, rankings) {
-    const outerBase = commonClasses(tiles);
-    const labelEls = tiles.map((t) => t.children[0]?.children[0]).filter(Boolean);
-    const labelBase = commonClasses(labelEls);
-    const valueEls = tiles.map((t) => t.children[0]?.children[1]?.children[0]).filter(Boolean);
-    const valueBase = commonClasses(valueEls);
-
-    const byTier = {};
-    tiles.forEach((tile, i) => {
-      const href = tile.getAttribute("href") || "";
-      const key = href.slice(RANK_HREF_PREFIX.length);
-      const tier = rankings?.[key]?.tier;
-      if (!tier || byTier[tier]) return; // first real tile of this tier wins
-
-      const labelEl = labelEls[i];
-      const valueEl = valueEls[i];
-      const badgeOuter = tile.children[1];
-      const badgeInner = badgeOuter?.querySelector('[class*="chnava"]');
-      const badgeIconHolder = badgeInner?.children[0];
-      const badgeVariant = badgeInner
-        ? Array.from(badgeInner.classList).find(
-            (c) => c.startsWith("chnava") && !BADGE_BASE_CLASSES.includes(c)
-          )
-        : null;
-
-      byTier[tier] = {
-        outer: variantClasses(tile, outerBase),
-        label: labelEl ? variantClasses(labelEl, labelBase) : [],
-        value: valueEl ? variantClasses(valueEl, valueBase) : [],
-        badgeVariant: badgeVariant || null,
-        badgeIconHTML: badgeIconHolder ? badgeIconHolder.innerHTML : null,
-      };
-    });
-
-    return { outerBase, labelBase, valueBase, byTier };
+  function isTileGrid(el) {
+    return el.tagName === "DIV" && el.children.length >= 3 && Array.from(el.children).every(looksLikeRealTile);
   }
 
-  // Clones a real rank tile (so it automatically inherits WarEra's current styling)
-  // and repoints its label/icon/value/badge/colors at the given ranking category instead of
-  // hardcoding CSS.
-  function buildTile(referenceTile, key, stat, palette) {
+  // Finds the RANKINGS card by its header text (the one thing that's stayed stable across both
+  // markup changes so far) rather than any class name or href, then walks outward from there,
+  // widening scope one ancestor at a time, until a descendant structurally looks like a tile
+  // grid — however many layout-only wrapper divs WarEra currently nests it behind, and whether
+  // the header itself is a link, a button, or a plain div.
+  function findRankingsGrid() {
+    const headerLabel = Array.from(document.querySelectorAll("span")).find(
+      (el) => el.children.length === 0 && el.textContent.trim() === CARD_HEADER_TEXT
+    );
+    if (!headerLabel) return null;
+    let scope = headerLabel.parentElement;
+    for (let hops = 0; scope && hops < 6; hops++, scope = scope.parentElement) {
+      const walker = document.createTreeWalker(scope, NodeFilter.SHOW_ELEMENT);
+      let node;
+      while ((node = walker.nextNode())) {
+        if (node !== headerLabel && isTileGrid(node)) return node;
+      }
+    }
+    return null;
+  }
+
+  // Clones a real rank tile (so it automatically inherits WarEra's current styling) and repoints
+  // its label/icon/value/badge at the given stat instead of hardcoding CSS. Tier-based coloring
+  // used to be read off real tiles via their href-encoded key — dropped rather than guessed, since
+  // tiles no longer carry their ranking key anywhere in the DOM; a cloned tile just inherits
+  // whatever look the reference tile already has.
+  function buildTile(referenceTile, key, stat) {
     const tile = referenceTile.cloneNode(true);
     tile.setAttribute(MARKER_ATTR, key);
-    tile.setAttribute("href", `${RANK_HREF_PREFIX}${key}`);
 
     try {
-      const contentDiv = tile.children[0]; // label + value wrapper
+      const contentDiv = findContentDiv(tile);
+      const badgeOuter = findBadgeOuter(tile);
+      findSparklineDiv(tile, contentDiv, badgeOuter)?.remove(); // template's chart data doesn't apply here
+
       const labelSpan = contentDiv.children[0];
       const valueWrapperDiv = contentDiv.children[1];
       const valueSpan = valueWrapperDiv.children[0];
@@ -335,33 +331,12 @@
         </svg>
       `;
 
-      const tierInfo = stat?.tier ? palette?.byTier[stat.tier] : null;
-      if (tierInfo) {
-        swapVariant(tile, palette.outerBase, tierInfo.outer);
-        swapVariant(labelSpan, palette.labelBase, tierInfo.label);
-        swapVariant(valueSpan, palette.valueBase, tierInfo.value);
-      }
-
-      const badgeOuter = tile.children[1];
       const badgeInner = badgeOuter?.querySelector('[class*="chnava"]');
       const badgeNumber = badgeInner?.querySelector("span");
       if (stat?.rank != null && badgeInner && badgeNumber) {
         badgeNumber.textContent = String(stat.rank);
-        if (tierInfo?.badgeVariant) {
-          const currentVariant = Array.from(badgeInner.classList).find(
-            (c) => c.startsWith("chnava") && !BADGE_BASE_CLASSES.includes(c)
-          );
-          if (currentVariant && currentVariant !== tierInfo.badgeVariant) {
-            badgeInner.classList.remove(currentVariant);
-            badgeInner.classList.add(tierInfo.badgeVariant);
-          }
-        }
-        if (tierInfo?.badgeIconHTML) {
-          const iconHolder = badgeInner.children[0];
-          if (iconHolder) iconHolder.innerHTML = tierInfo.badgeIconHTML;
-        }
       } else if (badgeOuter) {
-        badgeOuter.remove(); // no rank/tier data available; don't show a fabricated badge
+        badgeOuter.remove(); // no rank data available; don't show a fabricated badge
       }
 
       if (NON_NAVIGABLE_KEYS.has(key)) {
@@ -447,17 +422,14 @@
     }
   }
 
-  // A real stat tile is an `<a>` with exactly two children — the label+value content div, and the
-  // rank badge. Clicking a tile opens WarEra's own ranking-detail popup (rank history chart +
-  // "Compare with" + a list of quick links to OTHER ranking categories) — those quick links reuse
-  // the exact same `/rankings?rank=...` href prefix, but each wraps a single <button> instead, with
-  // no badge sibling. Without this check, tryInject would mistake that popup's own link list for
-  // the real tile grid whenever it's open, and spam a "View ranking" clone into it per category
-  // state.rankings has — buildTile's hardcoded content-div lookup grabs the wrong nested elements
-  // on a <button>-shaped link and silently fails to relabel the clone, so it stays stuck reading
-  // "View ranking" instead of the intended label/value.
+  // A real stat tile is some element (no longer reliably an <a> — WarEra moved most of them to
+  // plain <div>s) with a content div in the shape findContentDiv expects: a label <span> and a
+  // value <div>. The BUTTON exclusion guards against the ranking-detail popup's "other categories"
+  // quick-link list, which used to share this grid's href prefix; kept as a cheap defensive check
+  // even though grid discovery is now scoped to the Rankings card itself, so that list is no
+  // longer a sibling tryInject would even see.
   function looksLikeRealTile(el) {
-    return el.children.length === 2 && el.children[0].tagName !== "BUTTON";
+    return el.tagName !== "BUTTON" && !!findContentDiv(el);
   }
 
   function tryInject() {
@@ -472,39 +444,45 @@
     }
     if (!state.rankings) return; // still loading, or fetch failed/empty
 
-    const originalTiles = Array.from(
-      document.querySelectorAll(`a[href^="${RANK_HREF_PREFIX}"]`)
-    ).filter((el) => !el.hasAttribute(MARKER_ATTR) && looksLikeRealTile(el));
-    if (originalTiles.length === 0) return;
-
-    const grid = originalTiles[0].parentElement;
+    const grid = findRankingsGrid();
     if (!grid) return;
 
-    const existingKeys = new Set(
-      Array.from(grid.querySelectorAll(`a[href^="${RANK_HREF_PREFIX}"]`)).map((el) =>
-        (el.getAttribute("href") || "").slice(RANK_HREF_PREFIX.length)
-      )
+    const originalTiles = Array.from(grid.children).filter(
+      (el) => !el.hasAttribute(MARKER_ATTR) && looksLikeRealTile(el)
+    );
+    if (originalTiles.length === 0) return;
+
+    // Our own injected clones are tracked by MARKER_ATTR regardless of tag; real WarEra tiles no
+    // longer carry their ranking key anywhere in the DOM, so the only way left to tell "is this
+    // ranking category already shown natively" is to match its rendered label text.
+    const existingInjectedKeys = new Set(
+      Array.from(grid.querySelectorAll(`[${MARKER_ATTR}]`)).map((el) => el.getAttribute(MARKER_ATTR))
+    );
+    const existingRealLabels = new Set(
+      originalTiles
+        .map((el) => findContentDiv(el)?.children[0]?.textContent?.trim().toLowerCase())
+        .filter(Boolean)
     );
 
     const missingRankingKeys = Object.keys(state.rankings).filter(
-      (key) => !existingKeys.has(key) && !EXCLUDED_RANKING_KEYS.has(key)
+      (key) =>
+        !existingInjectedKeys.has(key) &&
+        !existingRealLabels.has((LABELS[key] || humanizeKey(key)).toLowerCase()) &&
+        !EXCLUDED_RANKING_KEYS.has(key)
     );
     const missingExtraKeys = EXTRA_TILES.filter(
-      (extra) => extra.getStat() !== undefined && !existingKeys.has(extra.key)
+      (extra) => extra.getStat() !== undefined && !existingInjectedKeys.has(extra.key)
     ).map((extra) => extra.key);
     if (missingRankingKeys.length === 0 && missingExtraKeys.length === 0) return;
 
-    const reference =
-      originalTiles.find((el) => el.getAttribute("href") === PREFERRED_TEMPLATE_HREF) ||
-      originalTiles[originalTiles.length - 1];
-    const palette = buildTierPalette(originalTiles, state.rankings);
+    const reference = originalTiles.find((t) => findBadgeOuter(t)) || originalTiles[0];
 
     for (const key of missingRankingKeys) {
-      grid.appendChild(buildTile(reference, key, state.rankings[key], palette));
+      grid.appendChild(buildTile(reference, key, state.rankings[key]));
     }
     for (const key of missingExtraKeys) {
       const extra = EXTRA_TILES.find((e) => e.key === key);
-      grid.appendChild(buildTile(reference, key, extra.getStat(), palette));
+      grid.appendChild(buildTile(reference, key, extra.getStat()));
     }
   }
 
