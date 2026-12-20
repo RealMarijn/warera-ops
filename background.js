@@ -101,31 +101,55 @@ function broadcastAuthChanged() {
   browser.runtime.sendMessage({ type: "WARERA_OPS_AUTH_CHANGED" }).catch(() => {});
 }
 
-// Serializes concurrent refresh attempts — see getValidAccessToken's comment below for why this
-// exists. null whenever no refresh is currently in progress.
+// Serializes concurrent refresh attempts within THIS worker instance — see getValidAccessToken's
+// comment below for why this exists, and why it's not sufficient by itself. null whenever no
+// refresh is currently in progress in this instance.
 let refreshInFlight = null;
+
+// Cross-instance lock: refreshInFlight above only dedupes calls landing in the SAME live service
+// worker. Chrome can kill and respawn this worker at any time (idle timeout, memory pressure,
+// computer sleep) — each respawn resets refreshInFlight to null, so two calls arriving in two
+// different instances a moment apart had no way to know about each other, and could each fire
+// their own /api/ext/auth/refresh with the same (about-to-be-stale) token. storage.local survives
+// a respawn, so a short-lived marker there closes most of that gap: before starting a fresh
+// refresh, check whether another (possibly now-dead) instance claimed one recently, and if so,
+// wait briefly for that instance's result instead of racing it. This narrows the remaining window
+// to the gap between reading and writing the lock itself (storage.local has no atomic
+// compare-and-swap) — the backend's grace-window handling (rotate_extension_session /
+// ext_auth_refresh in wareraNL-bot) is what makes anything that still slips through harmless
+// (re-answers an unlucky loser with the same token pair instead of revoking the session) rather
+// than this trying to be a perfect mutex.
+const REFRESH_LOCK_KEY = "wopsRefreshLockAt";
+const REFRESH_LOCK_TTL_MS = 15_000; // generous vs. a normal refresh's round-trip time
+const REFRESH_LOCK_POLL_MS = 250;
+const REFRESH_LOCK_POLL_ATTEMPTS = 8; // ~2s total
+
+// Waits to see if the instance that set `lockAt` finishes (and stores a fresh token) before we'd
+// give up and attempt our own refresh. Returns the fresh token, or undefined if we should stop
+// waiting and reassess (lock cleared/changed, or we simply ran out of patience).
+async function waitForOtherRefresh(lockAt) {
+  for (let i = 0; i < REFRESH_LOCK_POLL_ATTEMPTS; i++) {
+    await sleep(REFRESH_LOCK_POLL_MS);
+    const auth = await getStoredAuth();
+    if (auth.accessToken && auth.accessExp - ACCESS_TOKEN_REFRESH_SKEW_MS > Date.now()) {
+      return auth.accessToken; // the other instance finished and stored a fresh token
+    }
+    const stored = await browser.storage.local.get(REFRESH_LOCK_KEY);
+    if (stored[REFRESH_LOCK_KEY] !== lockAt) return undefined; // lock cleared/changed — stop waiting
+  }
+  return undefined; // gave up — caller will attempt its own refresh
+}
 
 // Returns a live access token, refreshing it first if it's missing/near-expiry.
 // Refresh tokens rotate on every use (see extension_tokens.py) — a session that
 // was revoked server-side (logged out elsewhere, de-whitelisted, or a shared
 // token got caught by reuse detection) surfaces here as a failed refresh, which
 // clears local state so the UI falls back to "logged out" instead of retrying
-// forever with a dead token.
-//
-// This is routinely called from several content scripts/pollers around the same
-// moment (proxy poll, bases/bunkers poll, the popup's connection check, ...).
-// Without de-duplication, each would independently fire its own
-// /api/ext/auth/refresh using the SAME (not-yet-rotated) refresh token —
-// extension_auth.py's rotate_extension_session only lets the FIRST of those
-// succeed, and by design (reuse detection) treats every other concurrent use of
-// that same token as a red flag. The losing caller's request would then fail
-// here and wipe out the auth the winning caller had just stored moments earlier
-// — an entirely self-inflicted logout that reportedly happened roughly daily
-// (enough pollers, run for long enough, eventually collide). Funneling every
-// call through one shared in-flight promise means only one refresh HTTP
-// request is ever made per service-worker lifetime, so this race can no longer
-// happen client-side — legitimate server-side reuse detection (e.g. a token
-// actually shared across two separate browser profiles) is unaffected.
+// forever with a dead token. A refresh request that never got a response at all
+// (offline, DNS hiccup, the service worker dying mid-fetch, ...) is different: the
+// token was never actually presented in a way the server could react to, so it's
+// still perfectly valid — that case fails this one attempt without touching
+// stored auth, instead of wiping a perfectly good session over a network blip.
 async function getValidAccessToken() {
   const auth = await getStoredAuth();
   if (!auth.refreshToken) return null;
@@ -133,25 +157,50 @@ async function getValidAccessToken() {
     return auth.accessToken;
   }
   if (refreshInFlight) return refreshInFlight;
+
+  const existingLock = (await browser.storage.local.get(REFRESH_LOCK_KEY))[REFRESH_LOCK_KEY];
+  if (existingLock && Date.now() - existingLock < REFRESH_LOCK_TTL_MS) {
+    const got = await waitForOtherRefresh(existingLock);
+    if (got) return got;
+    // Timed out waiting, or the other instance's attempt cleared/failed — fall through and try.
+  }
+
   refreshInFlight = (async () => {
+    const myLock = Date.now();
+    await browser.storage.local.set({ [REFRESH_LOCK_KEY]: myLock });
     try {
-      const res = await fetch(`${BACKEND}/api/ext/auth/refresh`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ refresh_token: auth.refreshToken }),
-      });
-      if (!res.ok) throw new Error(`refresh failed: HTTP ${res.status}`);
+      // Re-check in case the wait above (or another instance entirely) already refreshed this.
+      const latest = await getStoredAuth();
+      if (latest.accessToken && latest.accessExp - ACCESS_TOKEN_REFRESH_SKEW_MS > Date.now()) {
+        return latest.accessToken;
+      }
+
+      let res;
+      try {
+        res = await fetch(`${BACKEND}/api/ext/auth/refresh`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ refresh_token: latest.refreshToken }),
+        });
+      } catch (err) {
+        console.warn("[WarEra Ops] token refresh request failed (network), keeping existing auth:", err);
+        return null;
+      }
+
+      if (!res.ok) throw new Error(`refresh rejected: HTTP ${res.status}`);
       const data = await res.json();
-      await storeAuth({ ...data, user: auth.user });
+      await storeAuth({ ...data, user: latest.user });
       broadcastAuthChanged();
       return data.access_token;
     } catch (err) {
-      console.warn("[WarEra Ops] token refresh failed, logging out locally:", err);
+      console.warn("[WarEra Ops] token refresh rejected, logging out locally:", err);
       await clearStoredAuth();
       broadcastAuthChanged();
       return null;
     } finally {
       refreshInFlight = null;
+      const stored = await browser.storage.local.get(REFRESH_LOCK_KEY);
+      if (stored[REFRESH_LOCK_KEY] === myLock) await browser.storage.local.remove(REFRESH_LOCK_KEY);
     }
   })();
   return refreshInFlight;
