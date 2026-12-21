@@ -193,6 +193,23 @@
     const j = await r.json();
     return j[0].result.data;
   };
+  // Batched query: many procedures in ONE credentialed request (so it still scopes to the viewer's
+  // session, which single-call trpcRaw relies on too). POST form to avoid long-URL limits. Returns an
+  // array of each call's `result.data` (null for any that errored), in order.
+  const trpcBatchRaw = async (calls) => {
+    const procs = calls.map((c) => c.proc).join(",");
+    const body = {};
+    calls.forEach((c, i) => { body[i] = c.input; });
+    const r = await fetch("https://api2.warera.io/trpc/" + procs + "?batch=1", {
+      method: "POST",
+      credentials: "include",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (!r.ok) throw new Error("batch " + r.status);
+    const j = await r.json();
+    return (j || []).map((e) => (e && e.result ? e.result.data : null));
+  };
   const trpcNull = async (proc) => {
     const input = { json: null, meta: { values: ["undefined"] } };
     const url = "https://api2.warera.io/trpc/" + proc +
@@ -2661,6 +2678,35 @@
     }
   };
 
+  // Batched form: loot-sniper's periodic sweep over every visible row sends ONE requestOwnPositionBatch
+  // with the whole list instead of a requestOwnPosition each — turning ~130 single HTTP requests into a
+  // handful of batched ones (chunked), to stop that sweep from tripping 429s. Each answer is still
+  // posted back as a normal "ownPosition" message the panel already handles, keyed by (battleId, pool).
+  const OWN_BATCH_CHUNK = 25;
+  const postOwn = (x, position, value) => window.postMessage(
+    { __wdl: CHANNEL, kind: "ownPosition", reqId: x.reqId, battleId: x.battleId, pool: x.pool, position, value },
+    location.origin
+  );
+  const requestOwnPositionBatch = async (list) => {
+    for (let i = 0; i < list.length; i += OWN_BATCH_CHUNK) {
+      const chunk = list.slice(i, i + OWN_BATCH_CHUNK);
+      const calls = chunk.map((x) => ({
+        proc: "battleRanking.getUserRankingPosition",
+        input: Object.assign(x.pool === "battle" ? { battleId: x.battleId } : { roundId: x.roundId },
+          { side: "merged", type: "user", dataType: "damage" }),
+      }));
+      let datas;
+      try { datas = await trpcBatchRaw(calls); }
+      catch (_) { chunk.forEach((x) => postOwn(x, null, 0)); continue; }
+      chunk.forEach((x, j) => {
+        const p = (datas[j] && datas[j].json) || datas[j] || {};
+        const position = Number(p.position);
+        const value = position >= 1 ? Number(p.value) || 0 : 0;
+        postOwn(x, position >= 1 ? position : -1, value);
+      });
+    }
+  };
+
   // ---- SPA navigation (see extension/loot-sniper.js) ----------------------
   // Only callable from MAIN world, since window.next is the page's own global, not visible from an
   // ISOLATED content script — this is why loot-sniper.js (which needs browser.storage, so it can't
@@ -2712,6 +2758,7 @@
     else if (d.kind === "setCountryPanelPinned") setCountryPanelPinned(d.panelId, !!d.pinned);
     else if (d.kind === "requestBattleList") buildBattleList();
     else if (d.kind === "requestOwnPosition") requestOwnPosition(d.battleId, d.roundId, d.pool, d.reqId);
+    else if (d.kind === "requestOwnPositionBatch") requestOwnPositionBatch(d.list || []);
     else if (d.kind === "navigateTo") navigateTo(d.path);
     else if (d.kind === "requestCountryList") sendCountryList();
     else if (d.kind === "requestMuList") ensureMuList();
