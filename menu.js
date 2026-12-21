@@ -40,6 +40,8 @@ const toggles = [
   { el: document.getElementById("toggle-loot-sniper"), key: "lootSniperEnabled", defaultOn: false },
   // Off by default, opt-in — pages the battle ranking per rarity (no login), NOT auth-gated.
   { el: document.getElementById("toggle-loot-thresholds"), key: "lootThresholdsEnabled", defaultOn: false },
+  // Sums item "current value" in the Ongoing-battles Expected-loot modal (expected-loot-value.js). No login.
+  { el: document.getElementById("toggle-expected-loot-value"), key: "expectedLootValueEnabled", defaultOn: true },
   // Inventory/account page features (watched by their own feature scripts).
   { el: document.getElementById("toggle-inventory-export"), key: "inventoryExportEnabled", defaultOn: true },
   { el: document.getElementById("toggle-account-value"), key: "accountInventoryValueEnabled", defaultOn: true },
@@ -158,7 +160,7 @@ for (const el of mapFeatureEls) el.addEventListener("change", updateMapCount);
 // ── "Battle features" collapsible group ───────────────────────────────────
 // Same accordion pattern as the map group, for stat features injected into the
 // battle view (currently just Open contracts).
-const battleFeatureKeys = ["openContractsEnabled", "battleBonusEnabled", "lootSniperEnabled", "lootThresholdsEnabled"];
+const battleFeatureKeys = ["openContractsEnabled", "battleBonusEnabled", "lootSniperEnabled", "lootThresholdsEnabled", "expectedLootValueEnabled"];
 const battleFeatureEls = battleFeatureKeys
   .map((key) => toggles.find((t) => t.key === key)?.el)
   .filter(Boolean);
