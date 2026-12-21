@@ -292,7 +292,7 @@
     #${PANEL_ID} .ls-table { width:100%; border-collapse:separate; border-spacing:0 5px; font-size:12.5px; }
     #${PANEL_ID} .ls-table thead th { position:sticky; top:0; z-index:1; padding:3px 8px 6px; font-weight:600;
       font-size:9px; letter-spacing:.4px; text-transform:uppercase; color:rgba(238,240,244,0.42); text-align:left;
-      background:rgba(8,9,11,0.98); }
+      background:rgb(12,18,20); }
     #${PANEL_ID} .ls-table th.r, #${PANEL_ID} .ls-table td.r { text-align:right; }
     #${PANEL_ID} .ls-row { cursor:pointer; }
     #${PANEL_ID} .ls-row > td { background:rgba(255,255,255,0.045); border-top:1px solid rgba(255,255,255,0.06);

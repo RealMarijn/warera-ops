@@ -123,8 +123,7 @@
       background: rgba(59,178,115,0.25); color: #7fe0ab; margin-left: 6px; }
     .wops-pt .pt-muted { opacity: 0.55; }
     #${PAGE_ID} { padding-top: 16px; }
-    #${PAGE_ID} .pt-page-card { background: rgba(16,17,20,0.85); border: 1px solid rgba(255,255,255,0.1);
-      border-radius: 6px; padding: 14px 16px; }
+    #${PAGE_ID} .pt-page-card { background: rgb(14,20,22); border-radius: 6px; padding: 14px 16px; }
     #${PAGE_ID} .pt-page-card + .pt-page-card { margin-top: 14px; }
     #${PAGE_ID} .pt-page-title { font-weight: 700; font-size: 15px; margin-bottom: 10px; letter-spacing: .3px; }
   `;

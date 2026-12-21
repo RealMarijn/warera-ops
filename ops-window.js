@@ -30,6 +30,12 @@
     shadow: "0 6px 20px rgba(0,0,0,0.6)", font: "\"Saira\", system-ui, sans-serif",
   };
   const ACCENT = "rgb(214,140,80)";
+  // Matched to WarEra's own UI rather than the shared PANEL_STYLE: its panel surface color as rendered
+  // on screen (sampled from the live page — its surfaces are translucent layers, so no single theme
+  // variable equals it), a slightly darker strip for the header, and its 6px card radius. No outline.
+  const WIN_BG = "rgb(12,18,20)";
+  const WIN_HEADER_BG = "rgb(9,14,15)";
+  const WIN_RADIUS = "6px";
 
   const registry = new Map(); // id -> tab def, in registration order
   const mounted = new Map();  // id -> { el, shown }
@@ -54,12 +60,12 @@
   // ── DOM ─────────────────────────────────────────────────────────────────────────────────────────
   const CSS = `
     #${ROOT_ID} { position: fixed; display: none; flex-direction: column; box-sizing: border-box;
-      min-width: ${MIN_W}px; min-height: ${MIN_H}px; resize: both; overflow: hidden;
-      background: ${PS.background}; border: ${PS.border}; border-radius: ${PS.radius};
+      min-width: ${MIN_W}px; min-height: ${MIN_H}px; overflow: hidden;
+      background: ${WIN_BG}; border: none; border-radius: ${WIN_RADIUS};
       box-shadow: ${PS.shadow}; color: #eef0f4; font: 12px/1.4 ${PS.font}; }
     #${ROOT_ID} * { box-sizing: border-box; }
     #${ROOT_ID} .ow-head { display: flex; align-items: stretch; flex: 0 0 auto; min-height: 36px;
-      background: ${PS.headerBackground}; border-bottom: ${PS.headerBorderBottom}; cursor: move; user-select: none; }
+      background: ${WIN_HEADER_BG}; border-bottom: ${PS.headerBorderBottom}; cursor: move; user-select: none; }
     #${ROOT_ID} .ow-logo { width: 18px; height: 18px; margin: 9px 6px 0 10px; flex: none; opacity: .9; }
     #${ROOT_ID} .ow-tabs { display: flex; align-items: stretch; min-width: 0; overflow-x: auto; scrollbar-width: none; }
     #${ROOT_ID} .ow-tabs::-webkit-scrollbar { display: none; }
@@ -75,12 +81,20 @@
     #${ROOT_ID} .ow-btn:hover { opacity: 1; background: rgba(255,255,255,0.06); }
     #${ROOT_ID} .ow-spacer { flex: 1 1 auto; min-width: 12px; }
     #${ROOT_ID} .ow-body { position: relative; flex: 1 1 auto; min-height: 0; }
+    #${ROOT_ID} .ow-rz { position: absolute; z-index: 3; }
+    #${ROOT_ID} .ow-rz[data-resize="e"]  { top: 36px; right: 0; bottom: 14px; width: 6px; cursor: ew-resize; }
+    #${ROOT_ID} .ow-rz[data-resize="w"]  { top: 36px; left: 0; bottom: 14px; width: 6px; cursor: ew-resize; }
+    #${ROOT_ID} .ow-rz[data-resize="s"]  { left: 14px; right: 14px; bottom: 0; height: 6px; cursor: ns-resize; }
+    #${ROOT_ID} .ow-rz[data-resize="sw"] { left: 0; bottom: 0; width: 14px; height: 14px; cursor: nesw-resize; }
+    #${ROOT_ID} .ow-rz[data-resize="se"] { right: 0; bottom: 0; width: 14px; height: 14px; cursor: nwse-resize;
+      background: linear-gradient(135deg, transparent 55%, rgba(255,255,255,0.28) 55%, rgba(255,255,255,0.28) 62%,
+        transparent 62%, transparent 72%, rgba(255,255,255,0.28) 72%, rgba(255,255,255,0.28) 79%, transparent 79%); }
     #${ROOT_ID} .ow-pane { position: absolute; inset: 0; overflow-y: auto; padding: 10px 12px; }
     #${ROOT_ID} .ow-pane::-webkit-scrollbar { width: 8px; }
     #${ROOT_ID} .ow-pane::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.12); border-radius: 4px; }
     #${ROOT_ID} .ow-empty { padding: 24px 12px; text-align: center; opacity: .55; }
     #${ROOT_ID} .ow-menu { position: absolute; z-index: 2; min-width: 200px; padding: 4px;
-      background: ${PS.headerBackground}; border: ${PS.border}; border-radius: ${PS.radius}; box-shadow: ${PS.shadow}; cursor: default; }
+      background: ${WIN_HEADER_BG}; border: none; border-radius: ${WIN_RADIUS}; box-shadow: ${PS.shadow}; cursor: default; }
     #${ROOT_ID} .ow-menu-item { padding: 6px 10px; border-radius: 3px; cursor: pointer; font-weight: 600; }
     #${ROOT_ID} .ow-menu-item:hover { background: rgba(255,255,255,0.08); }
     #${ROOT_ID} .ow-menu-item.locked { opacity: .4; cursor: default; background: none; }
@@ -106,7 +120,10 @@
         <div class="ow-spacer"></div>
         <div class="ow-btn" data-minimize title="Minimize (click the WarEra Ops toolbar icon to reopen)">&#8212;</div>
       </div>
-      <div class="ow-body" data-body></div>`;
+      <div class="ow-body" data-body></div>
+      <div class="ow-rz" data-resize="e"></div><div class="ow-rz" data-resize="w"></div>
+      <div class="ow-rz" data-resize="s"></div><div class="ow-rz" data-resize="sw"></div>
+      <div class="ow-rz" data-resize="se"></div>`;
     document.body.appendChild(root);
     if (window.WarEraOps && window.WarEraOps.registerPanel) window.WarEraOps.registerPanel(root);
 
@@ -125,7 +142,7 @@
       if (menu && !menu.contains(e.target) && !e.target.closest("[data-plus]")) menu.remove();
     });
     makeDraggable();
-    watchResize();
+    makeResizable();
     window.addEventListener("resize", () => { if (visible) applyRect(); });
     return root;
   }
@@ -166,15 +183,29 @@
     });
     window.addEventListener("mouseup", () => { if (dragging) { dragging = false; saveRect(); } });
   }
-  function watchResize() {
-    // The CSS resize handle changes width/height inline — mirror that back into rect and persist it.
-    new ResizeObserver(() => {
-      if (!visible || anim || root.style.display === "none") return;
-      const w = root.offsetWidth, h = root.offsetHeight;
-      if (rect && (Math.abs(w - rect.width) > 1 || Math.abs(h - rect.height) > 1)) {
-        rect.width = w; rect.height = h; saveRect();
+  // Our own edge/corner handles rather than CSS `resize: both`: the native grip lives in the
+  // bottom-right corner underneath the scrolling tab pane, so it couldn't be grabbed reliably.
+  function makeResizable() {
+    let drag = null; // { dir, x, y, rect }
+    root.addEventListener("mousedown", (e) => {
+      const handle = e.target.closest("[data-resize]");
+      if (!handle || e.button !== 0) return;
+      drag = { dir: handle.getAttribute("data-resize"), x: e.clientX, y: e.clientY, rect: { ...rect } };
+      e.preventDefault();
+    });
+    window.addEventListener("mousemove", (e) => {
+      if (!drag) return;
+      const dx = e.clientX - drag.x, dy = e.clientY - drag.y, r0 = drag.rect;
+      if (drag.dir.includes("e")) rect.width = Math.max(MIN_W, r0.width + dx);
+      if (drag.dir.includes("s")) rect.height = Math.max(MIN_H, r0.height + dy);
+      if (drag.dir.includes("w")) {
+        const width = Math.max(MIN_W, r0.width - dx);
+        rect.left = r0.left + (r0.width - width);
+        rect.width = width;
       }
-    }).observe(root);
+      applyRect();
+    });
+    window.addEventListener("mouseup", () => { if (drag) { drag = null; saveRect(); } });
   }
 
   // ── minimize / restore animation (towards the toolbar icon, top-right of the browser) ──────────
