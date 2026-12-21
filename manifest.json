@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "WarEra Ops",
-  "version": "0.2.13",
+  "version": "0.3.0",
   "description": "Adds extra stats, a live battle damage tracker, and map overlays (bases, bunkers, resistance, proxy countries) to WarEra.",
   "browser_specific_settings": {
     "gecko": {
@@ -25,8 +25,7 @@
       "32": "icons/icon32.png",
       "48": "icons/icon48.png",
       "128": "icons/icon128.png"
-    },
-    "default_popup": "menu.html"
+    }
   },
   "permissions": ["storage"],
   "host_permissions": [
@@ -35,7 +34,8 @@
     "https://api4.warera.io/*",
     "https://api5.warera.io/*",
     "https://api6.warera.io/*",
-    "https://warera.realmarijn.nl/*"
+    "https://warera.realmarijn.nl/*",
+    "https://app.warera.io/*"
   ],
   "background": {
     "service_worker": "background.js",
@@ -44,18 +44,18 @@
   "content_scripts": [
     {
       "matches": ["https://app.warera.io/*"],
-      "js": ["browser-polyfill.js", "common.js", "rankings.js", "country-rankings.js", "mu-rankings.js", "inventory-export.js", "battle-money-totals.js", "account-inventory-value.js", "battle-contracts.js", "battle-bonus.js", "intel-feed.js", "hud-regen.js", "loot-sniper.js", "loot-thresholds.js"],
+      "js": ["browser-polyfill.js", "common.js", "ops-window.js", "menu.js", "rankings.js", "country-rankings.js", "mu-rankings.js", "inventory-export.js", "battle-money-totals.js", "account-inventory-value.js", "battle-contracts.js", "battle-bonus.js", "intel-feed.js", "hud-regen.js", "loot-sniper.js", "loot-thresholds.js", "profit-tracker.js"],
       "run_at": "document_idle"
     },
     {
       "matches": ["https://app.warera.io/*"],
-      "js": ["tools/dmg-lines/hook.js", "tools/dmg-lines/map.js", "tools/sr-map/sr-map.js", "tools/base-map/base-map.js"],
+      "js": ["tools/dmg-lines/hook.js", "tools/dmg-lines/map.js", "tools/sr-map/sr-map.js", "tools/base-map/base-map.js", "own-id.js"],
       "run_at": "document_start",
       "world": "MAIN"
     },
     {
       "matches": ["https://app.warera.io/*"],
-      "js": ["tools/dmg-lines/overlay.js", "tools/sr-map/sr-overlay.js", "tools/base-map/base-overlay.js"],
+      "js": ["tools/dmg-lines/overlay.js", "tools/sr-map/sr-overlay.js", "tools/base-map/base-overlay.js", "own-id-relay.js"],
       "run_at": "document_start",
       "world": "ISOLATED"
     }
@@ -64,6 +64,10 @@
     {
       "resources": ["assets/images/*", "assets/images/equipment/*"],
       "matches": ["<all_urls>"]
+    },
+    {
+      "resources": ["menu.html", "icons/icon32.png"],
+      "matches": ["https://app.warera.io/*"]
     }
   ]
 }

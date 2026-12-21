@@ -1,6 +1,12 @@
-// Feature: a floating "Loot sniper" panel. Pick a gear rarity (exclusive, one at a time — no Common
-// chip, since loot never actually drops at that rarity) and it lists the ongoing battles where loot
-// of that rarity is snipeable right now, cheapest (least damage needed) first.
+// Feature: the "Loot sniper" tab of the WarEra Ops window (ops-window.js). Pick a gear rarity
+// (exclusive, one at a time — no Common chip, since loot never actually drops at that rarity) and it
+// lists the ongoing battles where loot of that rarity is snipeable right now, cheapest (least damage
+// needed) first, with each battle's live round progress (round number, rounds won, ground points).
+//
+// Optional auto-switch (off by default, toggled in the tab): while you're on a battle page from the
+// list, once your damage there reaches the chosen % (100-200) of that battle's cheapest listed snipe,
+// it navigates to the next-cheapest battle you don't have yet. Scanning normally only runs while the
+// tab is on screen; with auto-switch on it keeps running while the window is minimized too.
 //
 // It scans WarEra's OWN API directly, client-side — no backend involved — at the cost of only
 // covering the ~30-ish battles battle.getGroupedActiveBattles returns for the viewer, and of being
@@ -8,14 +14,11 @@
 // per-rarity loot data (which battle isn't available from a game-wide backend scan) in exchange for
 // viewer-scoped coverage and more API calls.
 //
-// Whitelist-gated (popup toggle hidden until Discord login succeeds — see menu.js's authGatedEls),
-// same as this extension's other heavier/opt-in features — not because the scan itself needs a
-// WarEra login (it doesn't), but as a matter of access-control policy for this specific feature.
+// Whitelist-gated (a "gated" window tab, only available after Discord login) — not because the scan
+// itself needs a WarEra login (it doesn't), but as a matter of access-control policy.
 //
-// Deliberately NOT wired through window.WarEraOps.registerFeature (see the bottom of this file) — that
-// would tie it to the "Extra stats" popup switch, the extension-wide master kill switch every other
-// feature cascades from. Loot sniper stays independent of that: gated only by its own FEATURE_KEY and
-// Discord login, so toggling "Extra stats" off doesn't quietly take it down too.
+// Deliberately NOT wired through window.WarEraOps.registerFeature — that would tie it to the "Extra
+// stats" master switch every other feature cascades from. It's driven purely by its window tab.
 //
 // How loot/sniping works (confirmed live): each battle has a merged damage ranking (both sides in one
 // list, value-descending). Every rank is pre-assigned a loot item (the ranking entry's `lootItem`),
@@ -38,8 +41,14 @@
 // progressively. Nothing runs unless the panel is open AND at least one rarity is selected.
 (function () {
   const CHANNEL = "warera-dmg-lines"; // reuse dmg-lines' MAIN-world helper for in-app navigation
-  const FEATURE_KEY = "lootSniperEnabled";
+  const TAB_ID = "loot-sniper";
   const RARITIES_KEY = "lootSniperRarities";
+  const AUTO_KEY = "lootSniperAutoSwitch";        // default off
+  const AUTO_PCT_KEY = "lootSniperAutoSwitchPct"; // 100 | 125 | 150 | 175 | 200
+  const AUTO_COOLDOWN_MS = 8000;             // never auto-switch twice within this window
+  const AUTO_REVISIT_BLOCK_MS = 10 * 60000;  // don't auto-switch back into a battle we just left
+  const POINTS_TO_WIN_ROUND = 300;           // WarEra's pointsToWinRound (from its frontend bundle)
+  const DEF_COLOR = "#5b9bff", ATT_COLOR = "#ff8a4c";
   const PANEL_ID = "warera-ops-loot-sniper-panel";
   const REFRESH_MS = 120000;   // auto-refresh cadence while open (every 2 min; manual ↻ always available)
   // How deep the periodic forced refresh pre-scans every battle, regardless of which rarity is
@@ -194,6 +203,30 @@
     return meta;
   }
 
+  // ── live round progress (battle.getLiveBattleData) ─────────────────────────
+  // Confirmed live: { battle: { roundIds, roundHistory: [{ wonBy: "attacker"|"defender", ... }] },
+  //   round: { attackerPoints, defenderPoints, ... } } — current round number is roundIds.length.
+  const liveByBattle = new Map(); // battleId -> { round, attWon, defWon, attPts, defPts }
+  async function fetchLive(battleId) {
+    try {
+      const d = await batchedGet("battle.getLiveBattleData", { battleId });
+      if (!d || !d.battle) return;
+      const hist = d.battle.roundHistory || [];
+      liveByBattle.set(battleId, {
+        round: (d.battle.roundIds || []).length || hist.length + 1,
+        attWon: hist.filter((h) => h.wonBy === "attacker").length,
+        defWon: hist.filter((h) => h.wonBy === "defender").length,
+        attPts: (d.round && d.round.attackerPoints) || 0,
+        defPts: (d.round && d.round.defenderPoints) || 0,
+      });
+    } catch (_) {}
+  }
+  async function refreshLive(rows) {
+    const ids = [...new Set(rows.map((r) => r.id))];
+    await Promise.all(ids.map(fetchLive));
+    scheduleRender();
+  }
+
   // ── scan one pool of one battle: cheapest (min value) entry per selected rarity ─────────────────
   // Returns { [rarity]: { value, code, rank } } plus `capped` (true if we hit MAX_PAGES before
   // dropping below the lowest selected rarity, so its figure is an approximate floor).
@@ -272,7 +305,7 @@
     #${PANEL_ID} .ls-row.qual > td { background:rgba(59,178,115,0.15); border-color:rgba(59,178,115,0.28); }
     #${PANEL_ID} .ls-row.qual:hover > td { background:rgba(59,178,115,0.24); }
     #${PANEL_ID} .ls-row.qual > td:first-child { border-left:3px solid ${QUAL_GREEN}; padding-left:7px; }
-    #${PANEL_ID} .ls-bt { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-weight:600; max-width:200px; }
+    #${PANEL_ID} .ls-bt { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-weight:600; max-width:170px; }
     #${PANEL_ID} .ls-pool { display:inline-block; font-size:10px; font-weight:700; letter-spacing:.4px; padding:2px 6px;
       border-radius:5px; background:rgba(255,255,255,0.09); color:rgba(238,240,244,0.6); margin-right:6px; vertical-align:middle; }
     #${PANEL_ID} .ls-rar { display:inline-flex; align-items:center; gap:6px; font-size:13px; font-weight:700;
@@ -280,8 +313,18 @@
     #${PANEL_ID} .ls-need { font-weight:700; font-variant-numeric:tabular-nums; color:#f0c968; }
     #${PANEL_ID} .ls-you { font-weight:700; font-variant-numeric:tabular-nums; }
     #${PANEL_ID} .ls-check { color:${QUAL_GREEN}; font-weight:700; margin-right:3px; }
-    #${PANEL_ID}::-webkit-scrollbar, #${PANEL_ID} [data-body]::-webkit-scrollbar { width:8px; }
-    #${PANEL_ID} [data-body]::-webkit-scrollbar-thumb { background:rgba(255,255,255,0.12); border-radius:4px; }
+    #${PANEL_ID} .ls-round { font-size:11px; font-variant-numeric:tabular-nums; }
+    #${PANEL_ID} .ls-round-top { opacity:.75; }
+    #${PANEL_ID} .ls-round-bar { position:relative; width:72px; height:5px; margin:3px 0 2px; border-radius:3px;
+      background:rgba(255,255,255,0.08); overflow:hidden; }
+    #${PANEL_ID} .ls-round-bar > span { position:absolute; top:0; bottom:0; }
+    #${PANEL_ID} .ls-round-bar::after { content:""; position:absolute; left:50%; top:0; bottom:0; width:1px; background:rgba(0,0,0,0.6); }
+    #${PANEL_ID} .ls-toolbar { display:flex; align-items:center; gap:8px; flex-wrap:wrap; font-size:11px; }
+    #${PANEL_ID} .ls-toolbar select { color-scheme:dark; font:inherit; font-size:11px; padding:2px 4px; border-radius:4px;
+      border:1px solid rgba(255,255,255,0.16); background:rgba(255,255,255,0.06); color:#eef0f4; }
+    #${PANEL_ID} .ls-toolbar label { display:inline-flex; align-items:center; gap:5px; cursor:pointer; }
+    #${PANEL_ID} .ls-icon-btn { cursor:pointer; opacity:.7; font-size:13px; }
+    #${PANEL_ID} .ls-icon-btn:hover { opacity:1; }
   `;
   let cssInjected = false;
   function ensureCSS() {
@@ -291,24 +334,6 @@
     style.textContent = CSS;
     document.head.appendChild(style);
     cssInjected = true;
-  }
-
-  function makeDraggable(panel, handle) {
-    let dragging = false, offX = 0, offY = 0;
-    handle.addEventListener("mousedown", (e) => {
-      if (e.target.closest("[data-close]") || e.target.closest("[data-rarity]") ||
-          e.target.closest("[data-refresh]") || e.target.closest("[data-minimize]")) return;
-      dragging = true;
-      const r = panel.getBoundingClientRect();
-      offX = e.clientX - r.left; offY = e.clientY - r.top;
-      panel.style.right = "auto"; e.preventDefault();
-    });
-    window.addEventListener("mousemove", (e) => {
-      if (!dragging) return;
-      panel.style.left = Math.max(0, Math.min(window.innerWidth - 40, e.clientX - offX)) + "px";
-      panel.style.top = Math.max(0, Math.min(window.innerHeight - 40, e.clientY - offY)) + "px";
-    });
-    window.addEventListener("mouseup", () => { dragging = false; });
   }
 
   // Common (r=1) is never offered — loot never drops at that rarity in practice, so filtering for it
@@ -337,57 +362,47 @@
     return out.join("");
   }
 
-  let minimized = false;
+  const AUTO_PCTS = [100, 125, 150, 175, 200];
+  function autoPctOptionsHTML() {
+    return AUTO_PCTS.map((p) => `<option value="${p}"${p === autoPct ? " selected" : ""}>${p}%</option>`).join("");
+  }
+
+  // The panel now lives inside the WarEra Ops window's "Loot sniper" tab (ops-window.js) rather than
+  // its own floating box — mountEl is that tab's pane while the tab is open, null otherwise.
+  let mountEl = null;
 
   function ensurePanel() {
+    if (!mountEl) return null;
     let panel = document.getElementById(PANEL_ID);
     if (panel) return panel;
     ensureCSS();
     panel = document.createElement("div");
     panel.id = PANEL_ID;
-    Object.assign(panel.style, {
-      position: "fixed", top: "80px", right: "16px", width: "580px", maxHeight: "70vh",
-      display: "flex", flexDirection: "column",
-      background: PS.background, border: PS.border, borderRadius: PS.radius,
-      boxShadow: PS.shadow, color: "#eef0f4", font: `12px/1.4 ${PS.font}`,
-      overflow: "hidden",
-    });
     panel.innerHTML = `
-      <div data-drag-handle style="display:flex;align-items:center;justify-content:space-between;
-        padding:9px 12px;background:${PS.headerBackground};border-bottom:${PS.headerBorderBottom};cursor:move;
-        font-weight:700;font-size:13px;letter-spacing:.2px;flex:0 0 auto;">
-        <span>Loot sniper</span>
-        <span style="display:flex;align-items:center;gap:10px;">
-          <span data-countdown title="Time until the next automatic battle refresh" style="font-size:10px;opacity:0.5;font-variant-numeric:tabular-nums;white-space:nowrap;"></span>
-          <span data-refresh title="Rescan now (auto-updates every ~2 min)" style="cursor:pointer;opacity:0.7;">↻</span>
-          <span data-minimize title="Minimize" style="cursor:pointer;opacity:0.7;">▾</span>
-          <span data-close title="Turn off (WarEra Ops popup)" style="cursor:pointer;opacity:0.7;padding:0 2px;">✕</span>
-        </span>
+      <div style="margin-bottom:8px;">
+        <div style="font-size:9.5px;letter-spacing:.4px;text-transform:uppercase;opacity:0.5;margin-bottom:6px;">Rarities to snipe</div>
+        <div data-rarities style="display:flex;flex-wrap:wrap;gap:5px;">${rarityChipsHTML()}</div>
       </div>
-      <div data-content style="display:flex;flex-direction:column;flex:1 1 auto;min-height:0;">
-        <div style="padding:9px 12px 5px;flex:0 0 auto;">
-          <div style="font-size:9.5px;letter-spacing:.4px;text-transform:uppercase;opacity:0.5;margin-bottom:6px;">Rarities to snipe</div>
-          <div data-rarities style="display:flex;flex-wrap:nowrap;gap:5px;">${rarityChipsHTML()}</div>
-        </div>
-        <div data-status style="padding:2px 12px 5px;font-size:10px;opacity:0.6;flex:0 0 auto;"></div>
-        <div data-body style="padding:0 10px 10px;overflow-y:auto;flex:1 1 auto;min-height:0;"></div>
+      <div class="ls-toolbar" style="margin-bottom:4px;">
+        <label title="When you've dealt enough damage in the battle you're on (for its cheapest snipe of the selected rarity), jump to the next-cheapest battle in this list you don't have yet. Keeps running while the window is minimized.">
+          <input type="checkbox" data-auto ${autoSwitch ? "checked" : ""}> Auto-switch to next battle at
+        </label>
+        <select data-auto-pct title="100% = exactly the damage needed for the item. Shooting a bit more guards against others overtaking you.">${autoPctOptionsHTML()}</select>
+        <span style="flex:1 1 auto;"></span>
+        <span data-countdown title="Time until the next automatic battle refresh" style="opacity:0.5;white-space:nowrap;"></span>
+        <span class="ls-icon-btn" data-refresh title="Rescan now (auto-updates every ~2 min)">&#8635;</span>
       </div>
+      <div data-auto-note style="font-size:10.5px;color:#f0c968;min-height:0;"></div>
+      <div data-status style="padding:2px 0 4px;font-size:10px;opacity:0.6;"></div>
+      <div data-body></div>
     `;
-    document.body.appendChild(panel);
-    panel.querySelector("[data-close]").addEventListener("click", () => {
-      browser.storage.local.set({ [FEATURE_KEY]: false });
-    });
+    mountEl.appendChild(panel);
     panel.querySelector("[data-refresh]").addEventListener("click", () => requestScan(true));
-    // Minimize just hides the content below the header — scanning keeps running in the background
-    // (so results are already there the moment it's expanded again), only the display is collapsed.
-    // Not persisted across reloads, same as this extension's other panel collapse toggles.
-    panel.querySelector("[data-minimize]").addEventListener("click", () => {
-      minimized = !minimized;
-      const content = panel.querySelector("[data-content]");
-      const btn = panel.querySelector("[data-minimize]");
-      content.style.display = minimized ? "none" : "flex";
-      btn.textContent = minimized ? "▸" : "▾";
-      btn.title = minimized ? "Expand" : "Minimize";
+    panel.querySelector("[data-auto]").addEventListener("change", (e) => {
+      browser.storage.local.set({ [AUTO_KEY]: e.target.checked });
+    });
+    panel.querySelector("[data-auto-pct]").addEventListener("change", (e) => {
+      browser.storage.local.set({ [AUTO_PCT_KEY]: parseInt(e.target.value, 10) });
     });
     panel.querySelector("[data-rarities]").addEventListener("click", (e) => {
       const chip = e.target.closest("[data-rarity]");
@@ -398,17 +413,11 @@
       refreshChips();
       requestScan();
     });
-    makeDraggable(panel, panel.querySelector("[data-drag-handle]"));
-    if (window.WarEraOps && window.WarEraOps.registerPanel) window.WarEraOps.registerPanel(panel);
     return panel;
   }
   function removePanel() {
     const p = document.getElementById(PANEL_ID);
-    if (p) {
-      if (window.WarEraOps && window.WarEraOps.unregisterPanel) window.WarEraOps.unregisterPanel(p);
-      p.remove();
-    }
-    minimized = false; // next open starts expanded, not stuck minimized from a previous session
+    if (p) p.remove();
   }
   function refreshChips() {
     const host = document.getElementById(PANEL_ID)?.querySelector("[data-rarities]");
@@ -445,6 +454,24 @@
       : "";
     // The icon already conveys the gear slot — no "boots"/"pants" text needed next to it.
     return `<span class="ls-rar" style="color:${color};background:${color}22;border:1px solid ${color}66;">${icon}${esc(name)}</span>`;
+  }
+
+  // Defender listed first, same order as the Battle column ("def vs att"). The bar is two halves
+  // meeting in the middle: defender's points fill from the left, attacker's from the right, each
+  // as a share of the 300 points that win the round.
+  function roundCellHTML(live) {
+    if (!live) return `<span style="opacity:0.3;">…</span>`;
+    const pct = (p) => Math.min(50, (p / POINTS_TO_WIN_ROUND) * 50);
+    const title = `Round ${live.round} · rounds won: defender ${live.defWon} – attacker ${live.attWon}` +
+      ` · ground points: defender ${live.defPts} – attacker ${live.attPts} (${POINTS_TO_WIN_ROUND} wins the round)`;
+    return `<div class="ls-round" title="${esc(title)}">
+      <div class="ls-round-top">R${live.round} · ${live.defWon}–${live.attWon}</div>
+      <div class="ls-round-bar">
+        <span style="left:0;width:${pct(live.defPts)}%;background:${DEF_COLOR};"></span>
+        <span style="right:0;width:${pct(live.attPts)}%;background:${ATT_COLOR};"></span>
+      </div>
+      <div><span style="color:${DEF_COLOR};">${live.defPts}</span> – <span style="color:${ATT_COLOR};">${live.attPts}</span></div>
+    </div>`;
   }
 
   // Your own damage cell + whether it already clears this row's loot. own: undefined (loading),
@@ -522,6 +549,7 @@
         ? { position: Math.max(prev.position || 0, incoming.position), value: prev.value }
         : incoming;
       scheduleRender();
+      checkAutoSwitch();
       return;
     }
 
@@ -545,12 +573,13 @@
         ownByKey[roundKey] = { position: 1, value: Math.max(prevVal, d.roundTotal) };
         changed = true;
       }
-      if (changed) scheduleRender();
+      if (changed) { scheduleRender(); checkAutoSwitch(); }
     }
   }
 
   function renderRows(rows, scanning) {
     const panel = ensurePanel();
+    if (!panel) return;
     const body = panel.querySelector("[data-body]");
     if (selectedRarities.size === 0) {
       body.innerHTML = `<div style="opacity:0.6;padding:8px 2px;">Pick a rarity above to start sniping.</div>`;
@@ -574,6 +603,7 @@
             ${qual ? `<span class="ls-check" title="You already have enough damage for this item">✓</span>` : ""}<span class="ls-pool" title="${poolTitle}">${poolLabel}</span>${flagImg(r.def.flag)}${esc(r.def.name)} <span style="opacity:0.45;">vs</span> ${flagImg(r.att.flag)}${esc(r.att.name)}
           </div>
         </td>
+        <td>${roundCellHTML(liveByBattle.get(r.id))}</td>
         <td class="r ls-need" title="Damage needed to take this item in the merged ranking. Snapshot — the live ranking keeps moving, so treat it as approximate.">${approx}${fmtDamage(r.dmg)}</td>
         <td>${lootBadgeHTML(r.code)}</td>
         <td class="r">${youCellHTML(own, r.dmg)}</td>
@@ -583,6 +613,7 @@
       <table class="ls-table">
         <thead><tr>
           <th>Battle</th>
+          <th title="Round number · rounds won (defender–attacker) · ground points this round (first to ${POINTS_TO_WIN_ROUND})">Round</th>
           <th class="r" title="Damage needed to snipe this item">Need</th>
           <th>Loot</th>
           <th class="r" title="Your own damage dealt in this pool — green once it's already enough">You</th>
@@ -643,6 +674,7 @@
         let meta;
         try { meta = await getBattleMeta(battleId); } catch (_) { done++; return; }
         if (meta.tournament) { done++; return; } // no country to belong to — never snipeable, skip entirely
+        const livePromise = fetchLive(battleId); // round progress column — batched alongside the ranking reads
         const pools = [{ pool: "battle", idp: { battleId } }];
         if (meta.roundId) pools.push({ pool: "round", idp: { roundId: meta.roundId } });
         for (const p of pools) {
@@ -671,6 +703,7 @@
               att: meta.att, def: meta.def });
           }
         }
+        await livePromise;
         done++;
         if (seq === scanSeq) { renderRows(rows, true); setStatus(`Scanning ${done}/${ids.length} battles…`); }
       });
@@ -680,6 +713,7 @@
         renderRows(rows, false);
         setStatus(`${rows.length} snipe${rows.length === 1 ? "" : "s"} · scanned ${ids.length} battles · ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`);
         ensureOwnPositions(rows); // fill in the "You" column / green qualify highlighting
+        checkAutoSwitch();
       }
     } catch (err) {
       console.warn("[WarEra Ops] loot sniper scan failed:", err);
@@ -691,89 +725,142 @@
     }
   }
 
+  // ── auto-switch to the next battle ───────────────────────────────────────────
+  // "Done" for a row = your damage in that row's pool is at least autoPct% of what the item needs.
+  // The battle you're on counts as done once its CHEAPEST listed row (for the selected rarities) is
+  // done; then we jump to the cheapest row elsewhere that isn't done yet. `need` is the last scan's
+  // snapshot (refreshed every 2 min) — hence the >100% options, to absorb others overtaking you.
+  const recentlyLeft = new Map(); // battleId -> when we auto-switched away from it
+  let lastAutoSwitchAt = 0;
+
+  function currentBattleId() {
+    const m = location.pathname.match(/^\/battle\/([a-f0-9]{24})/i);
+    return m ? m[1] : null;
+  }
+  function isDone(r) {
+    const o = ownByKey[rowKey(r)];
+    return !!(o && o.position >= 1 && o.value >= r.dmg * (autoPct / 100));
+  }
+  function setAutoNote(text) {
+    const el = document.getElementById(PANEL_ID)?.querySelector("[data-auto-note]");
+    if (el) el.textContent = text || "";
+  }
+  function checkAutoSwitch() {
+    if (!autoSwitch || !mountEl) return;
+    const cur = currentBattleId();
+    if (!cur) return;
+    const here = lastRows.filter((r) => r.id === cur);
+    if (!here.length) return;
+    const target = here.reduce((a, b) => (a.dmg <= b.dmg ? a : b));
+    if (!isDone(target)) return;
+    const now = Date.now();
+    if (now - lastAutoSwitchAt < AUTO_COOLDOWN_MS) return;
+    const next = lastRows.slice().sort((a, b) => a.dmg - b.dmg).find((r) =>
+      r.id !== cur && !isDone(r) && !(now - (recentlyLeft.get(r.id) || 0) < AUTO_REVISIT_BLOCK_MS));
+    const time = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    if (!next) {
+      setAutoNote(`${time} · ${autoPct}% reached here, but there's no other battle left to snipe.`);
+      return;
+    }
+    recentlyLeft.set(cur, now);
+    lastAutoSwitchAt = now;
+    setAutoNote(`${time} · ${autoPct}% reached in ${target.def.name} vs ${target.att.name} — switched to ${next.def.name} vs ${next.att.name}.`);
+    navigate("/battle/" + next.id);
+  }
+
   // ── lifecycle ────────────────────────────────────────────────────────────────
-  let featureEnabled = false;
-  let loggedIn = false; // Discord-login gate — see file-top comment
+  // Mounted = the window's Loot sniper tab is open. Running (scans + timers) = mounted AND (the tab is
+  // on screen OR auto-switch is on) — auto-switch has to keep watching while you fight with the
+  // window minimized; without it, there's no point scanning what nobody is looking at.
+  let tabShown = false;
+  let autoSwitch = false;
+  let autoPct = 100;
   let selectedRarities = new Set([6]); // Mythic by default — exclusive single-select, cheapest to scan
-  let storageListener = null;
   let refreshTimer = null;
   let ownPollTimer = null;
   let countdownTimer = null;
-  let nextRefreshAt = 0; // timestamp of the next automatic battle refresh, for the header countdown
+  let nextRefreshAt = 0; // timestamp of the next automatic battle refresh, for the toolbar countdown
 
-  const eff = () => featureEnabled && loggedIn;
+  const eff = () => !!mountEl && (tabShown || autoSwitch);
 
-  async function refreshAuth() {
-    try {
-      const status = await browser.runtime.sendMessage({ type: "WARERA_OPS_AUTH_STATUS" });
-      setLoggedIn(!!status?.loggedIn);
-    } catch (_) { setLoggedIn(false); }
-  }
-
-  function setLoggedIn(v) {
-    if (loggedIn === v) return;
-    loggedIn = v;
-    schedulePolling();
+  function stopTimers() {
+    if (refreshTimer) { clearInterval(refreshTimer); refreshTimer = null; }
+    if (ownPollTimer) { clearInterval(ownPollTimer); ownPollTimer = null; }
+    if (countdownTimer) { clearInterval(countdownTimer); countdownTimer = null; }
+    scanSeq++; // cancel any in-flight scan
   }
 
   function schedulePolling() {
-    if (eff()) {
-      ensurePanel();
-      refreshChips();
-      if (!refreshTimer) {
-        nextRefreshAt = Date.now() + REFRESH_MS;
-        refreshTimer = setInterval(() => { nextRefreshAt = Date.now() + REFRESH_MS; scan(true); }, REFRESH_MS);
-      }
-      if (!countdownTimer) countdownTimer = setInterval(updateCountdown, 1000);
-      updateCountdown();
-      if (!ownPollTimer) {
-        // The frequent 20s re-check only re-asks battles you're ACTUALLY fighting in (own position
-        // >= 1) — those are the only ones whose "You" damage moves. Battles you haven't entered (the
-        // vast majority of the list) never change, so re-polling all ~130 rows every 20s was pure
-        // wasted load; the full sweep across every row still happens once per 2-min scan cycle.
-        ownPollTimer = setInterval(() => {
-          if (!lastRows.length) return;
-          const fought = lastRows.filter((r) => { const o = ownByKey[rowKey(r)]; return o && o.position >= 1; });
-          if (fought.length) ensureOwnPositions(fought);
-        }, OWN_POSITION_REFRESH_MS);
-      }
-      scan();
-    } else {
-      removePanel();
-      if (refreshTimer) { clearInterval(refreshTimer); refreshTimer = null; }
-      if (ownPollTimer) { clearInterval(ownPollTimer); ownPollTimer = null; }
-      if (countdownTimer) { clearInterval(countdownTimer); countdownTimer = null; }
-      scanSeq++; // cancel any in-flight scan
-      ownByKey = {}; latestReqByKey = {}; lastRows = [];
+    if (!eff()) { stopTimers(); return; }
+    if (refreshTimer) return; // already running
+    ensurePanel();
+    refreshChips();
+    nextRefreshAt = Date.now() + REFRESH_MS;
+    refreshTimer = setInterval(() => { nextRefreshAt = Date.now() + REFRESH_MS; scan(true); }, REFRESH_MS);
+    countdownTimer = setInterval(updateCountdown, 1000);
+    updateCountdown();
+    // The frequent 20s re-check only re-asks battles you're ACTUALLY fighting in (own position
+    // >= 1) — those are the only ones whose "You" damage moves. The full sweep across every row
+    // still happens once per 2-min scan cycle. Round progress for the listed battles refreshes here too.
+    ownPollTimer = setInterval(() => {
+      if (!lastRows.length) return;
+      const fought = lastRows.filter((r) => { const o = ownByKey[rowKey(r)]; return o && o.position >= 1; });
+      if (fought.length) ensureOwnPositions(fought);
+      if (tabShown) refreshLive(lastRows);
+    }, OWN_POSITION_REFRESH_MS);
+    scan();
+  }
+
+  window.addEventListener("message", onOwnMessage);
+  browser.storage.onChanged.addListener((changes, areaName) => {
+    if (areaName !== "local") return;
+    if (RARITIES_KEY in changes && !document.getElementById(PANEL_ID)) {
+      const v = changes[RARITIES_KEY].newValue;
+      if (Array.isArray(v)) selectedRarities = new Set(v);
     }
-  }
+    if (AUTO_KEY in changes) {
+      autoSwitch = changes[AUTO_KEY].newValue === true;
+      const box = document.getElementById(PANEL_ID)?.querySelector("[data-auto]");
+      if (box) box.checked = autoSwitch;
+      if (!autoSwitch) setAutoNote("");
+      schedulePolling();
+      checkAutoSwitch();
+    }
+    if (AUTO_PCT_KEY in changes) {
+      autoPct = AUTO_PCTS.includes(changes[AUTO_PCT_KEY].newValue) ? changes[AUTO_PCT_KEY].newValue : 100;
+      const sel = document.getElementById(PANEL_ID)?.querySelector("[data-auto-pct]");
+      if (sel) sel.value = String(autoPct);
+      checkAutoSwitch();
+    }
+  });
 
-  function activate() {
-    window.addEventListener("message", onOwnMessage);
-    storageListener = (changes, areaName) => {
-      if (areaName !== "local") return;
-      if (FEATURE_KEY in changes) { featureEnabled = changes[FEATURE_KEY].newValue === true; schedulePolling(); }
-      if (RARITIES_KEY in changes && !document.getElementById(PANEL_ID)) {
-        const v = changes[RARITIES_KEY].newValue;
-        if (Array.isArray(v)) selectedRarities = new Set(v);
-      }
-      // Login/logout lands as token changes in storage (background.js owns these); runtime
-      // broadcasts don't reach content scripts, so this is how we notice (see cheap-loot.js).
-      if ("wopsRefreshToken" in changes || "wopsAccessToken" in changes) refreshAuth();
-    };
-    browser.storage.onChanged.addListener(storageListener);
-    browser.storage.local.get([FEATURE_KEY, RARITIES_KEY]).then((v) => {
-      featureEnabled = v[FEATURE_KEY] === true; // default off (opt-in, heavier scan)
-      if (Array.isArray(v[RARITIES_KEY])) selectedRarities = new Set(v[RARITIES_KEY]);
-      refreshAuth().then(schedulePolling);
-    });
-  }
+  const settingsLoaded = browser.storage.local.get([RARITIES_KEY, AUTO_KEY, AUTO_PCT_KEY]).then((v) => {
+    if (Array.isArray(v[RARITIES_KEY])) selectedRarities = new Set(v[RARITIES_KEY]);
+    autoSwitch = v[AUTO_KEY] === true;
+    autoPct = AUTO_PCTS.includes(v[AUTO_PCT_KEY]) ? v[AUTO_PCT_KEY] : 100;
+  });
 
-  // Deliberately NOT registered via window.WarEraOps.registerFeature — that ties a feature's
-  // activate()/deactivate() to the "Extra stats" popup switch (warera-ops-enabled), the extension-wide
-  // master kill switch every other feature cascades from. Loot sniper is meant to be independent of
-  // that: it's its own opt-in, whitelist-gated, heavier feature (see file-top comment), so it shouldn't
-  // silently stop working just because someone flips the general stats switch off. It activates once,
-  // unconditionally, on script load, and is gated only by its own FEATURE_KEY + Discord login.
-  activate();
+  window.WarEraOps.opsWindow.registerTab({
+    id: TAB_ID,
+    title: "Loot sniper",
+    gated: true,
+    mount(el) {
+      settingsLoaded.then(() => {
+        if (mountEl || !el.isConnected) return; // already mounted, or closed again before settings loaded
+        mountEl = el;
+        ensurePanel();
+        renderRows(lastRows, false);
+        schedulePolling();
+      });
+    },
+    unmount() {
+      stopTimers();
+      removePanel();
+      mountEl = null;
+      tabShown = false;
+      ownByKey = {}; latestReqByKey = {}; lastRows = [];
+    },
+    onShow() { tabShown = true; schedulePolling(); if (lastRows.length) refreshLive(lastRows); },
+    onHide() { tabShown = false; schedulePolling(); },
+  });
 })();

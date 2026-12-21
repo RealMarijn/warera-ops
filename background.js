@@ -76,6 +76,27 @@ browser.runtime.onMessage.addListener((message) => {
   return undefined;
 });
 
+// ── Toolbar icon: toggles the in-page WarEra Ops window (ops-window.js) ──
+// There's no popup anymore. On a WarEra tab, the click flips opsWindowVisible (every WarEra tab's
+// window follows that key). Anywhere else, it brings up a WarEra tab — an existing one if there is
+// one, else a new one — with the window opened.
+const WARERA_APP = "https://app.warera.io/";
+browser.action.onClicked.addListener(async (tab) => {
+  const { opsWindowVisible } = await browser.storage.local.get("opsWindowVisible");
+  if (tab?.url?.startsWith(WARERA_APP)) {
+    await browser.storage.local.set({ opsWindowVisible: !opsWindowVisible });
+    return;
+  }
+  await browser.storage.local.set({ opsWindowVisible: true });
+  const [existing] = await browser.tabs.query({ url: WARERA_APP + "*" });
+  if (existing) {
+    await browser.tabs.update(existing.id, { active: true });
+    await browser.windows.update(existing.windowId, { focused: true });
+  } else {
+    await browser.tabs.create({ url: WARERA_APP });
+  }
+});
+
 // ── Discord-login + token system (whitelist-gated access to our own backend) ──
 //
 // This background script owns the whole client-side auth lifecycle: pairing
@@ -239,7 +260,7 @@ async function getValidAccessToken() {
 // flip. Only applies to a key that has literally never been touched (undefined in storage); once a
 // user has made any explicit choice — on or off — this never overrides it again. Called once per
 // successful NEW pairing (not on routine token refresh), so it fires exactly once per account.
-const PREMIUM_DEFAULT_ON_KEYS = ["lootSniperEnabled", "lootThresholdsEnabled"];
+const PREMIUM_DEFAULT_ON_KEYS = ["lootThresholdsEnabled"];
 async function enableDefaultsOnFirstLogin() {
   const stored = await browser.storage.local.get(PREMIUM_DEFAULT_ON_KEYS);
   const toSet = {};

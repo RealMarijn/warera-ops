@@ -1,0 +1,412 @@
+// The one floating "WarEra Ops" window: a tab strip hosting every panel-style feature (loot sniper,
+// profit tracking, craft advisor, settings, ...) instead of each drawing its own floating panel.
+//
+// Clicking the toolbar icon toggles it (background.js flips opsWindowVisible — there's no popup
+// anymore). There's no close button, only minimize, which animates the window into the top-right
+// corner where the toolbar icon lives, so it's obvious where to click to get it back.
+//
+// Features register a tab from their own script (loaded after this one):
+//   window.WarEraOps.opsWindow.registerTab({
+//     id, title,
+//     gated,          // true = only available while logged in with Discord (whitelist)
+//     mount(el),      // tab opened (or page loaded with it open): build UI into el
+//     unmount(),      // tab closed / became unavailable: stop everything, el is removed afterwards
+//     onShow(), onHide(), // tab became / stopped being what's on screen (window visible + active tab)
+//   });
+// A mounted tab stays mounted (its DOM kept, just hidden) while another tab is active or the window
+// is minimized; each feature decides for itself whether to keep working in the background then.
+(function () {
+  const ROOT_ID = "warera-ops-window";
+  const K_VISIBLE = "opsWindowVisible";
+  const K_TABS = "opsWindowTabs";
+  const K_ACTIVE = "opsWindowActiveTab";
+  const K_RECT = "opsWindowRect";
+  const DEFAULT_TABS = ["loot-sniper", "profit", "craft-advisor", "settings"];
+  const MIN_W = 380, MIN_H = 260;
+
+  const PS = (window.WarEraOps && window.WarEraOps.PANEL_STYLE) || {
+    radius: "4px", background: "rgba(16,17,20,0.98)", border: "1px solid rgba(255,255,255,0.14)",
+    headerBackground: "rgba(8,9,11,0.98)", headerBorderBottom: "1px solid rgba(214,140,80,0.4)",
+    shadow: "0 6px 20px rgba(0,0,0,0.6)", font: "\"Saira\", system-ui, sans-serif",
+  };
+  const ACCENT = "rgb(214,140,80)";
+
+  const registry = new Map(); // id -> tab def, in registration order
+  const mounted = new Map();  // id -> { el, shown }
+  let stateLoaded = false;
+  let openTabs = DEFAULT_TABS.slice();
+  let activeTab = null;
+  let visible = false;
+  let rect = null;
+  let loggedIn = false;
+  let root = null;
+  let anim = null;
+
+  function esc(s) {
+    return String(s == null ? "" : s).replace(/[&<>"']/g, (c) => (
+      { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]
+    ));
+  }
+
+  const isAvailable = (id) => registry.has(id) && (!registry.get(id).gated || loggedIn);
+  const shownTabIds = () => openTabs.filter(isAvailable);
+
+  // ── DOM ─────────────────────────────────────────────────────────────────────────────────────────
+  const CSS = `
+    #${ROOT_ID} { position: fixed; display: none; flex-direction: column; box-sizing: border-box;
+      min-width: ${MIN_W}px; min-height: ${MIN_H}px; resize: both; overflow: hidden;
+      background: ${PS.background}; border: ${PS.border}; border-radius: ${PS.radius};
+      box-shadow: ${PS.shadow}; color: #eef0f4; font: 12px/1.4 ${PS.font}; }
+    #${ROOT_ID} * { box-sizing: border-box; }
+    #${ROOT_ID} .ow-head { display: flex; align-items: stretch; flex: 0 0 auto; min-height: 36px;
+      background: ${PS.headerBackground}; border-bottom: ${PS.headerBorderBottom}; cursor: move; user-select: none; }
+    #${ROOT_ID} .ow-logo { width: 18px; height: 18px; margin: 9px 6px 0 10px; flex: none; opacity: .9; }
+    #${ROOT_ID} .ow-tabs { display: flex; align-items: stretch; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+    #${ROOT_ID} .ow-tabs::-webkit-scrollbar { display: none; }
+    #${ROOT_ID} .ow-tab { display: flex; align-items: center; gap: 6px; padding: 0 8px 0 12px; cursor: pointer;
+      white-space: nowrap; font-weight: 600; font-size: 12px; opacity: .6; border-bottom: 2px solid transparent;
+      margin-bottom: -1px; }
+    #${ROOT_ID} .ow-tab:hover { opacity: .85; background: rgba(255,255,255,0.04); }
+    #${ROOT_ID} .ow-tab.active { opacity: 1; border-bottom-color: ${ACCENT}; background: rgba(255,255,255,0.05); }
+    #${ROOT_ID} .ow-tab-x { opacity: .45; font-size: 13px; line-height: 1; padding: 2px 3px; border-radius: 3px; }
+    #${ROOT_ID} .ow-tab-x:hover { opacity: 1; background: rgba(255,255,255,0.12); }
+    #${ROOT_ID} .ow-btn { display: flex; align-items: center; justify-content: center; width: 30px; flex: none;
+      cursor: pointer; opacity: .7; font-size: 16px; }
+    #${ROOT_ID} .ow-btn:hover { opacity: 1; background: rgba(255,255,255,0.06); }
+    #${ROOT_ID} .ow-spacer { flex: 1 1 auto; min-width: 12px; }
+    #${ROOT_ID} .ow-body { position: relative; flex: 1 1 auto; min-height: 0; }
+    #${ROOT_ID} .ow-pane { position: absolute; inset: 0; overflow-y: auto; padding: 10px 12px; }
+    #${ROOT_ID} .ow-pane::-webkit-scrollbar { width: 8px; }
+    #${ROOT_ID} .ow-pane::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.12); border-radius: 4px; }
+    #${ROOT_ID} .ow-empty { padding: 24px 12px; text-align: center; opacity: .55; }
+    #${ROOT_ID} .ow-menu { position: absolute; z-index: 2; min-width: 200px; padding: 4px;
+      background: ${PS.headerBackground}; border: ${PS.border}; border-radius: ${PS.radius}; box-shadow: ${PS.shadow}; cursor: default; }
+    #${ROOT_ID} .ow-menu-item { padding: 6px 10px; border-radius: 3px; cursor: pointer; font-weight: 600; }
+    #${ROOT_ID} .ow-menu-item:hover { background: rgba(255,255,255,0.08); }
+    #${ROOT_ID} .ow-menu-item.locked { opacity: .4; cursor: default; background: none; }
+    #${ROOT_ID} .ow-menu-note { padding: 6px 10px; font-size: 11px; opacity: .55; max-width: 240px; }
+  `;
+
+  function ensureRoot() {
+    if (root) return root;
+    const style = document.createElement("style");
+    style.id = ROOT_ID + "-css";
+    style.textContent = CSS;
+    document.head.appendChild(style);
+
+    root = document.createElement("div");
+    root.id = ROOT_ID;
+    let logo = "";
+    try { logo = `<img class="ow-logo" src="${esc(browser.runtime.getURL("icons/icon32.png"))}" alt="">`; } catch (_) {}
+    root.innerHTML = `
+      <div class="ow-head" data-drag>
+        ${logo}
+        <div class="ow-tabs" data-tabs></div>
+        <div class="ow-btn" data-plus title="Open a tab">+</div>
+        <div class="ow-spacer"></div>
+        <div class="ow-btn" data-minimize title="Minimize (click the WarEra Ops toolbar icon to reopen)">&#8212;</div>
+      </div>
+      <div class="ow-body" data-body></div>`;
+    document.body.appendChild(root);
+    if (window.WarEraOps && window.WarEraOps.registerPanel) window.WarEraOps.registerPanel(root);
+
+    root.querySelector("[data-minimize]").addEventListener("click", () => {
+      browser.storage.local.set({ [K_VISIBLE]: false });
+    });
+    root.querySelector("[data-plus]").addEventListener("click", (e) => { e.stopPropagation(); togglePlusMenu(); });
+    root.querySelector("[data-tabs]").addEventListener("click", (e) => {
+      const x = e.target.closest("[data-close-tab]");
+      if (x) { closeTab(x.getAttribute("data-close-tab")); return; }
+      const tab = e.target.closest("[data-tab]");
+      if (tab) setActive(tab.getAttribute("data-tab"));
+    });
+    document.addEventListener("mousedown", (e) => {
+      const menu = root.querySelector(".ow-menu");
+      if (menu && !menu.contains(e.target) && !e.target.closest("[data-plus]")) menu.remove();
+    });
+    makeDraggable();
+    watchResize();
+    window.addEventListener("resize", () => { if (visible) applyRect(); });
+    return root;
+  }
+
+  // ── geometry ────────────────────────────────────────────────────────────────────────────────────
+  function defaultRect() {
+    const width = Math.min(640, window.innerWidth - 32);
+    return { left: Math.max(0, window.innerWidth - width - 16), top: 80, width, height: Math.min(560, window.innerHeight - 100) };
+  }
+  function applyRect() {
+    if (!rect) rect = defaultRect();
+    rect.width = Math.max(MIN_W, Math.min(rect.width, window.innerWidth));
+    rect.height = Math.max(MIN_H, Math.min(rect.height, window.innerHeight));
+    rect.left = Math.max(0, Math.min(rect.left, window.innerWidth - 80));
+    rect.top = Math.max(0, Math.min(rect.top, window.innerHeight - 40));
+    Object.assign(root.style, {
+      left: rect.left + "px", top: rect.top + "px", width: rect.width + "px", height: rect.height + "px",
+    });
+  }
+  let saveTimer = null;
+  function saveRect() {
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => browser.storage.local.set({ [K_RECT]: rect }), 400);
+  }
+  function makeDraggable() {
+    const head = root.querySelector("[data-drag]");
+    let dragging = false, offX = 0, offY = 0;
+    head.addEventListener("mousedown", (e) => {
+      if (e.button !== 0 || e.target.closest("[data-tab], [data-plus], [data-minimize], .ow-menu")) return;
+      dragging = true;
+      offX = e.clientX - rect.left; offY = e.clientY - rect.top;
+      e.preventDefault();
+    });
+    window.addEventListener("mousemove", (e) => {
+      if (!dragging) return;
+      rect.left = e.clientX - offX; rect.top = e.clientY - offY;
+      applyRect();
+    });
+    window.addEventListener("mouseup", () => { if (dragging) { dragging = false; saveRect(); } });
+  }
+  function watchResize() {
+    // The CSS resize handle changes width/height inline — mirror that back into rect and persist it.
+    new ResizeObserver(() => {
+      if (!visible || anim || root.style.display === "none") return;
+      const w = root.offsetWidth, h = root.offsetHeight;
+      if (rect && (Math.abs(w - rect.width) > 1 || Math.abs(h - rect.height) > 1)) {
+        rect.width = w; rect.height = h; saveRect();
+      }
+    }).observe(root);
+  }
+
+  // ── minimize / restore animation (towards the toolbar icon, top-right of the browser) ──────────
+  function iconOffset() {
+    const cx = rect.left + rect.width / 2, cy = rect.top + rect.height / 2;
+    return `translate(${window.innerWidth - 60 - cx}px, ${-40 - cy}px) scale(0.05)`;
+  }
+  function applyVisible(next, animate) {
+    visible = next;
+    ensureRoot();
+    if (anim) { anim.cancel(); anim = null; }
+    if (visible) {
+      root.style.display = "flex";
+      applyRect();
+      if (animate && root.animate) {
+        anim = root.animate(
+          [{ transform: iconOffset(), opacity: 0.2 }, { transform: "none", opacity: 1 }],
+          { duration: 380, easing: "cubic-bezier(.2,.8,.3,1)" },
+        );
+        anim.onfinish = () => { anim = null; };
+      }
+    } else if (animate && root.animate && root.style.display !== "none") {
+      anim = root.animate(
+        [{ transform: "none", opacity: 1 }, { transform: iconOffset(), opacity: 0.15 }],
+        { duration: 420, easing: "cubic-bezier(.55,0,.75,.2)" },
+      );
+      anim.onfinish = () => { anim = null; if (!visible) root.style.display = "none"; };
+    } else {
+      root.style.display = "none";
+    }
+    updateShown();
+  }
+
+  // ── tabs ────────────────────────────────────────────────────────────────────────────────────────
+  function persistTabs() {
+    browser.storage.local.set({ [K_TABS]: openTabs, [K_ACTIVE]: activeTab });
+  }
+  function setActive(id) {
+    if (activeTab === id) return;
+    activeTab = id;
+    persistTabs();
+    reconcile();
+  }
+  function closeTab(id) {
+    const shown = shownTabIds();
+    const idx = shown.indexOf(id);
+    openTabs = openTabs.filter((t) => t !== id);
+    if (activeTab === id) {
+      const rest = shown.filter((t) => t !== id);
+      activeTab = rest[Math.min(idx, rest.length - 1)] || null;
+    }
+    persistTabs();
+    reconcile();
+  }
+  function openTab(id) {
+    if (!openTabs.includes(id)) openTabs.push(id);
+    activeTab = id;
+    persistTabs();
+    reconcile();
+  }
+
+  function togglePlusMenu() {
+    const existing = root.querySelector(".ow-menu");
+    if (existing) { existing.remove(); return; }
+    const closed = [...registry.keys()].filter((id) => !openTabs.includes(id) || !isAvailable(id));
+    const items = closed.map((id) => {
+      const def = registry.get(id);
+      const locked = !isAvailable(id);
+      return `<div class="ow-menu-item${locked ? " locked" : ""}" data-open="${esc(id)}"
+        title="${locked ? "Log in with Discord in the Settings tab to unlock" : ""}">${esc(def.title)}${locked ? " (locked)" : ""}</div>`;
+    }).join("");
+    const anyLocked = closed.some((id) => !isAvailable(id));
+    const menu = document.createElement("div");
+    menu.className = "ow-menu";
+    menu.innerHTML = (items || `<div class="ow-menu-note">All tabs are already open.</div>`) +
+      (anyLocked ? `<div class="ow-menu-note">Locked tabs need a Discord login (Settings tab).</div>` : "");
+    const plus = root.querySelector("[data-plus]");
+    menu.style.left = (plus.offsetLeft) + "px";
+    menu.style.top = (plus.offsetTop + plus.offsetHeight + 2) + "px";
+    menu.addEventListener("click", (e) => {
+      const item = e.target.closest("[data-open]");
+      if (!item || item.classList.contains("locked")) return;
+      menu.remove();
+      openTab(item.getAttribute("data-open"));
+    });
+    root.appendChild(menu);
+  }
+
+  function renderStrip(shown) {
+    root.querySelector("[data-tabs]").innerHTML = shown.map((id) => `
+      <div class="ow-tab${id === activeTab ? " active" : ""}" data-tab="${esc(id)}">
+        <span>${esc(registry.get(id).title)}</span>
+        <span class="ow-tab-x" data-close-tab="${esc(id)}" title="Close tab (reopen with +)">&times;</span>
+      </div>`).join("");
+  }
+
+  function safeCall(id, fn, ...args) {
+    try { return fn && fn(...args); } catch (err) { console.error(`[WarEra Ops] tab "${id}" failed`, err); }
+  }
+
+  function reconcile() {
+    if (!stateLoaded) return;
+    ensureRoot();
+    const shown = shownTabIds();
+    for (const [id, m] of [...mounted]) {
+      if (shown.includes(id)) continue;
+      if (m.shown) safeCall(id, registry.get(id)?.onHide);
+      safeCall(id, registry.get(id)?.unmount);
+      m.el.remove();
+      mounted.delete(id);
+    }
+    const body = root.querySelector("[data-body]");
+    for (const id of shown) {
+      if (mounted.has(id)) continue;
+      const el = document.createElement("div");
+      el.className = "ow-pane";
+      el.style.display = "none";
+      body.appendChild(el);
+      mounted.set(id, { el, shown: false });
+      safeCall(id, registry.get(id).mount, el);
+    }
+    if (!shown.includes(activeTab)) activeTab = shown[0] || null;
+    renderStrip(shown);
+    let empty = body.querySelector(".ow-empty");
+    if (!shown.length) {
+      if (!empty) {
+        empty = document.createElement("div");
+        empty.className = "ow-empty";
+        empty.textContent = "No tabs open — click + to open one.";
+        body.appendChild(empty);
+      }
+    } else if (empty) empty.remove();
+    for (const [id, m] of mounted) m.el.style.display = id === activeTab ? "" : "none";
+    updateShown();
+  }
+
+  function updateShown() {
+    for (const [id, m] of mounted) {
+      const now = visible && id === activeTab;
+      if (now === m.shown) continue;
+      m.shown = now;
+      safeCall(id, now ? registry.get(id).onShow : registry.get(id).onHide);
+    }
+  }
+
+  function registerTab(def) {
+    registry.set(def.id, def);
+    reconcile();
+  }
+  const isTabShown = (id) => !!mounted.get(id)?.shown;
+  const isTabMounted = (id) => mounted.has(id);
+  function showTab(id) {
+    if (!isAvailable(id)) return;
+    openTab(id);
+    if (!visible) browser.storage.local.set({ [K_VISIBLE]: true });
+  }
+
+  // ── auth (gated tabs) ───────────────────────────────────────────────────────────────────────────
+  async function refreshAuth() {
+    let next = false;
+    try {
+      const status = await browser.runtime.sendMessage({ type: "WARERA_OPS_AUTH_STATUS" });
+      next = !!status?.loggedIn;
+    } catch (_) {}
+    if (next !== loggedIn) {
+      loggedIn = next;
+      reconcile();
+      for (const cb of authListeners) safeCall("auth", cb, loggedIn);
+    }
+  }
+  const authListeners = [];
+  // cb(loggedIn) on every change, plus once right away (after the first status check) for the current state.
+  function onAuthChange(cb) {
+    authListeners.push(cb);
+    if (stateLoaded) safeCall("auth", cb, loggedIn);
+  }
+
+  browser.storage.onChanged.addListener((changes, area) => {
+    if (area !== "local" || !stateLoaded) return;
+    if (K_VISIBLE in changes) {
+      const next = changes[K_VISIBLE].newValue === true;
+      if (next !== visible) applyVisible(next, true);
+    }
+    if (K_TABS in changes && Array.isArray(changes[K_TABS].newValue)) {
+      const next = changes[K_TABS].newValue;
+      if (next.join() !== openTabs.join()) { openTabs = next.slice(); reconcile(); }
+    }
+    if ("wopsRefreshToken" in changes || "wopsAccessToken" in changes) refreshAuth();
+  });
+
+  browser.storage.local.get([K_VISIBLE, K_TABS, K_ACTIVE, K_RECT]).then(async (v) => {
+    if (Array.isArray(v[K_TABS])) openTabs = v[K_TABS];
+    activeTab = v[K_ACTIVE] || null;
+    rect = v[K_RECT] || null;
+    await refreshAuth();
+    stateLoaded = true;
+    reconcile();
+    for (const cb of authListeners) safeCall("auth", cb, loggedIn);
+    applyVisible(v[K_VISIBLE] === true, false);
+  });
+
+  // ── Settings tab: menu.html's own markup + menu.js's initSettings, inside a shadow root so the
+  //    settings stylesheet and WarEra's page styles can't leak into each other. ─────────────────────
+  let settingsCtl = null;
+  let settingsShown = false;
+  registerTab({
+    id: "settings",
+    title: "Settings",
+    gated: false,
+    async mount(el) {
+      const host = document.createElement("div");
+      el.appendChild(host);
+      const shadow = host.attachShadow({ mode: "open" });
+      const html = await (await fetch(browser.runtime.getURL("menu.html"))).text();
+      const doc = new DOMParser().parseFromString(html, "text/html");
+      doc.querySelectorAll("script").forEach((s) => s.remove());
+      const style = document.createElement("style");
+      style.textContent = [...doc.querySelectorAll("style")].map((s) => s.textContent).join("\n");
+      const wrap = document.createElement("div");
+      wrap.className = "ops-embedded";
+      wrap.append(...doc.body.childNodes);
+      shadow.append(style, wrap);
+      if (!host.isConnected || !window.WarEraOps.initSettings) return;
+      settingsCtl = window.WarEraOps.initSettings(shadow);
+      if (settingsShown) settingsCtl.show();
+    },
+    unmount() { if (settingsCtl) settingsCtl.hide(); settingsCtl = null; },
+    onShow() { settingsShown = true; if (settingsCtl) settingsCtl.show(); },
+    onHide() { settingsShown = false; if (settingsCtl) settingsCtl.hide(); },
+  });
+
+  window.WarEraOps = Object.assign(window.WarEraOps || {}, {
+    opsWindow: { registerTab, isTabShown, isTabMounted, showTab, onAuthChange, isLoggedIn: () => loggedIn },
+  });
+})();

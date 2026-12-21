@@ -5,7 +5,9 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>WarEra Ops</title>
     <style>
-      :root {
+      /* :host — this stylesheet is also used inside the floating window's Settings tab (a shadow
+         root, see ops-window.js), where :root doesn't match. */
+      :root, :host {
         --text: #eef0f4;
         --muted: rgba(238, 240, 244, 0.52);
         --faint: rgba(238, 240, 244, 0.38);
@@ -217,6 +219,22 @@
       .auth-note.error { color: #ff9a9a; }
       .conn-row { margin-top: 8px; }
       .conn-row[hidden] { display: none; }
+
+      /* Embedded in the floating window's Settings tab: the window supplies the frame, title and
+         background, so drop the popup's own glass card / fixed width / heading. */
+      .ops-embedded {
+        color: var(--text);
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Inter", system-ui, sans-serif;
+        font-size: 13px;
+        line-height: 1.45;
+        -webkit-font-smoothing: antialiased;
+      }
+      .ops-embedded .wrap {
+        margin: 0; padding: 2px 4px; border: none; background: transparent;
+        box-shadow: none; backdrop-filter: none; -webkit-backdrop-filter: none;
+      }
+      .ops-embedded h1, .ops-embedded .sub, .ops-embedded .hint { display: none; }
+
     </style>
   </head>
   <body>
@@ -407,17 +425,6 @@
               </span>
               <label class="switch">
                 <input type="checkbox" id="toggle-battle-bonus" />
-                <span class="slider"></span>
-              </label>
-            </div>
-
-            <div class="row" id="row-loot-sniper" hidden>
-              <span class="label">
-                <span>Loot sniper</span>
-                <small>Pick gear rarities and see which ongoing battles have that loot snipeable right now, cheapest (least damage) first. Scans the game directly — heavier, so it's opt-in. Whitelist-only (see Discord login above).</small>
-              </span>
-              <label class="switch">
-                <input type="checkbox" id="toggle-loot-sniper" />
                 <span class="slider"></span>
               </label>
             </div>
