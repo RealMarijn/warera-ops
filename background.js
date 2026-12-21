@@ -27,11 +27,39 @@ async function callApi(endpoint, params) {
   throw lastError ?? new Error("All API hosts failed");
 }
 
+// tRPC request batching: many procedure calls in ONE HTTP request (the same mechanism WarEra's own
+// client uses) — `POST /trpc/proc1,proc2,...?batch=1` with body `{0:input0,1:input1,...}` returns an
+// array `[{result:{data}}|{error}, ...]` in the same order. Lets heavy features (loot-sniper's
+// game-wide scan) collapse hundreds of per-battle calls into a handful of requests, avoiding 429s.
+async function callApiBatch(calls) {
+  const procs = calls.map((c) => c.endpoint).join(",");
+  const body = {};
+  calls.forEach((c, i) => { body[i] = c.params || {}; });
+  let lastError;
+  for (const base of API_HOSTS) {
+    try {
+      const res = await fetch(`${base}/${procs}?batch=1`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status} from ${base}`);
+      return await res.json();
+    } catch (err) {
+      lastError = err;
+    }
+  }
+  throw lastError ?? new Error("All API hosts failed");
+}
+
 // Generic passthrough so any feature can call any tRPC endpoint without background.js
 // needing a dedicated function per endpoint.
 browser.runtime.onMessage.addListener((message) => {
   if (message?.type === "WARERA_OPS_FETCH") {
     return callApi(message.endpoint, message.params);
+  }
+  if (message?.type === "WARERA_OPS_FETCH_BATCH") {
+    return callApiBatch(message.calls);
   }
   if (message?.type === "WARERA_OPS_AUTHED_FETCH") {
     return authedFetch(message.path, { method: message.method, body: message.body });

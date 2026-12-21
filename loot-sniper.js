@@ -41,7 +41,12 @@
   const FEATURE_KEY = "lootSniperEnabled";
   const RARITIES_KEY = "lootSniperRarities";
   const PANEL_ID = "warera-ops-loot-sniper-panel";
-  const REFRESH_MS = 180000;   // auto-refresh cadence while open (manual ↻ always available)
+  const REFRESH_MS = 120000;   // auto-refresh cadence while open (every 2 min; manual ↻ always available)
+  // How deep the periodic forced refresh pre-scans every battle, regardless of which rarity is
+  // selected right now. Uncommon (2) is the deepest chip there is, so pre-scanning to it means EVERY
+  // rarity switch (Uncommon…Mythic, and "All") is served entirely from poolCache with ZERO new
+  // requests. It makes each periodic scan page deep, but that's once per 2 min and fully batched.
+  const COVER_DOWN_TO = 2;
   // How often the "do I already qualify" own-damage column re-checks, independent of the much
   // heavier full rescan above — a plain re-ask for rows already on screen (no battle re-discovery,
   // no ranking paging), so this can run far more often and still feel properly live while you fight.
@@ -49,7 +54,9 @@
   const META_TTL_MS = 600000;  // how long a battle's getById (country/round) stays cached
   const POOL_CACHE_TTL_MS = REFRESH_MS; // how long a per-battle/pool ranking scan stays reusable across filter clicks
   const MAX_PAGES = 100;       // ranking pages (×100 ranks) per pool per battle — depth cap, see file-top comment
-  const CONCURRENCY = 4;       // battles scanned in parallel
+  const CONCURRENCY = 25;      // battles scanned in parallel — high on purpose so their same-page ranking
+                               // reads line up and get coalesced into one batched request (see batchedGet)
+  const BATCH_SIZE = 25;       // max tRPC procedures per batched HTTP request
 
   // ── rarity model (WarEra's own rarity names/colors; equipment code = base slot + tier digit 1-6,
   //    weapons/vehicles encode the same 1-6 tier through their own distinct code) ──────────────────
@@ -92,6 +99,41 @@
     return raw && raw.result ? raw.result.data : raw;
   }
 
+  // Request coalescer: every getRanking/getById call made within a tick is collected and sent as ONE
+  // batched tRPC request (background.js's WARERA_OPS_FETCH_BATCH), instead of one HTTP request each.
+  // With CONCURRENCY battles paging in lockstep this turns hundreds of per-page/per-battle requests
+  // into a handful of batched ones — the whole point of this rewrite (no more 429s). Each caller still
+  // just `await`s its own result like a normal single call.
+  function makeBatcher(maxBatch, flushMs) {
+    let queue = [];
+    let timer = null;
+    async function flush() {
+      const batch = queue; queue = []; if (timer) { clearTimeout(timer); timer = null; }
+      for (let i = 0; i < batch.length; i += maxBatch) {
+        const chunk = batch.slice(i, i + maxBatch);
+        let arr;
+        try {
+          arr = await browser.runtime.sendMessage({
+            type: "WARERA_OPS_FETCH_BATCH",
+            calls: chunk.map((c) => ({ endpoint: c.endpoint, params: c.params })),
+          });
+        } catch (err) { chunk.forEach((c) => c.reject(err)); continue; }
+        chunk.forEach((c, j) => {
+          const r = arr && arr[j];
+          if (r && r.result) c.resolve(r.result.data);
+          else if (r && r.error) c.reject(new Error((r.error && r.error.message) || "tRPC error"));
+          else c.resolve(null);
+        });
+      }
+    }
+    return (endpoint, params) => new Promise((resolve, reject) => {
+      queue.push({ endpoint, params, resolve, reject });
+      if (queue.length >= maxBatch) flush();
+      else if (!timer) timer = setTimeout(flush, flushMs);
+    });
+  }
+  const batchedGet = makeBatcher(BATCH_SIZE, 15);
+
   function navigate(path) {
     if (location.pathname === path) return;
     window.postMessage({ __wdl: CHANNEL, kind: "navigateTo", path }, window.location.origin);
@@ -132,7 +174,7 @@
   async function getBattleMeta(battleId) {
     const hit = metaCache.get(battleId);
     if (hit && Date.now() - hit.at < META_TTL_MS) return hit;
-    const b = await api("battle.getById", { battleId });
+    const b = await batchedGet("battle.getById", { battleId });
     const att = countryMeta(b && b.attacker && b.attacker.country);
     const def = countryMeta(b && b.defender && b.defender.country);
     const meta = {
@@ -167,7 +209,7 @@
       const input = Object.assign({ side: "merged", type: "user", dataType: "damage", limit: 100 }, rankIdParam);
       if (cursor) input.cursor = cursor;
       let d;
-      try { d = await api("battleRanking.getRanking", input); } catch (_) { break; }
+      try { d = await batchedGet("battleRanking.getRanking", input); } catch (_) { break; }
       const items = (d && d.items) || [];
       if (!items.length) break;
       let lastRar = null, anyLoot = false;
@@ -315,8 +357,9 @@
         padding:9px 12px;background:${PS.headerBackground};border-bottom:${PS.headerBorderBottom};cursor:move;
         font-weight:700;font-size:13px;letter-spacing:.2px;flex:0 0 auto;">
         <span>Loot sniper</span>
-        <span style="display:flex;align-items:center;gap:12px;">
-          <span data-refresh title="Rescan now (auto-updates every ~3 min)" style="cursor:pointer;opacity:0.7;">↻</span>
+        <span style="display:flex;align-items:center;gap:10px;">
+          <span data-countdown title="Time until the next automatic battle refresh" style="font-size:10px;opacity:0.5;font-variant-numeric:tabular-nums;white-space:nowrap;"></span>
+          <span data-refresh title="Rescan now (auto-updates every ~2 min)" style="cursor:pointer;opacity:0.7;">↻</span>
           <span data-minimize title="Minimize" style="cursor:pointer;opacity:0.7;">▾</span>
           <span data-close title="Turn off (WarEra Ops popup)" style="cursor:pointer;opacity:0.7;padding:0 2px;">✕</span>
         </span>
@@ -378,6 +421,18 @@
   function setRefreshIcon(spinning) {
     const el = document.getElementById(PANEL_ID)?.querySelector("[data-refresh]");
     if (el) el.style.opacity = spinning ? "0.3" : "0.7";
+    updateCountdown(); // reflect "refreshing…" / countdown immediately on scan start/end
+  }
+  // Countdown to the next automatic battle refresh (nextRefreshAt), ticked once a second. While any
+  // scan is actually running it shows "refreshing…" instead of a time.
+  function updateCountdown() {
+    const el = document.getElementById(PANEL_ID)?.querySelector("[data-countdown]");
+    if (!el) return;
+    if (scanning) { el.textContent = "refreshing…"; return; }
+    const ms = nextRefreshAt - Date.now();
+    if (ms <= 0) { el.textContent = "refreshing…"; return; }
+    const s = Math.ceil(ms / 1000);
+    el.textContent = `next in ${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
   }
 
   function lootBadgeHTML(code) {
@@ -418,6 +473,7 @@
     // "All" can now put several rarity rows on the same (battleId, pool) — own damage dealt doesn't
     // vary by rarity, so dedupe by rowKey instead of firing one redundant request per rarity row.
     const seen = new Set();
+    const list = [];
     for (const r of rows) {
       const key = rowKey(r);
       if (seen.has(key)) continue;
@@ -425,11 +481,23 @@
       if (!(key in ownByKey)) ownByKey[key] = undefined; // first sight — render as loading until it resolves
       ownReqSeq++;
       latestReqByKey[key] = ownReqSeq;
-      window.postMessage(
-        { __wdl: CHANNEL, kind: "requestOwnPosition", battleId: r.id, roundId: r.rid, pool: r.pool, reqId: ownReqSeq },
-        window.location.origin
-      );
+      list.push({ battleId: r.id, roundId: r.rid, pool: r.pool, reqId: ownReqSeq });
     }
+    // One message for the whole sweep — map.js's requestOwnPositionBatch coalesces these into batched
+    // getUserRankingPosition requests (chunked), instead of one HTTP request per row, then posts each
+    // answer back as a normal "ownPosition" message (handled below, unchanged).
+    if (list.length) {
+      window.postMessage({ __wdl: CHANNEL, kind: "requestOwnPositionBatch", list }, window.location.origin);
+    }
+  }
+
+  // The batched own-damage answers land as a burst (one postMessage per row); coalesce their re-renders
+  // into one per frame so a ~130-row sweep doesn't rebuild the table 130 times in a row.
+  let renderScheduled = false;
+  function scheduleRender() {
+    if (renderScheduled) return;
+    renderScheduled = true;
+    requestAnimationFrame(() => { renderScheduled = false; renderRows(lastRows, false); });
   }
   function pruneOwn(rows) {
     const live = new Set(rows.map(rowKey));
@@ -453,7 +521,7 @@
       ownByKey[key] = (incoming && prev && prev.value > incoming.value)
         ? { position: Math.max(prev.position || 0, incoming.position), value: prev.value }
         : incoming;
-      renderRows(lastRows, false);
+      scheduleRender();
       return;
     }
 
@@ -477,7 +545,7 @@
         ownByKey[roundKey] = { position: 1, value: Math.max(prevVal, d.roundTotal) };
         changed = true;
       }
-      if (changed) renderRows(lastRows, false);
+      if (changed) scheduleRender();
     }
   }
 
@@ -550,7 +618,10 @@
     const seq = ++scanSeq;
     setRefreshIcon(true);
     const selected = new Set(selectedRarities);
-    const minSel = Math.min(...selected);
+    // The periodic/forced refresh pre-scans down to at least Epic (COVER_DOWN_TO) no matter what's
+    // selected, so later filter switches between the deep rarities are pure poolCache hits (no fetch);
+    // a plain filter-click scan only goes as deep as the current pick needs.
+    const minSel = forceFresh ? Math.min(COVER_DOWN_TO, Math.min(...selected)) : Math.min(...selected);
     const rows = [];
     try {
       await ensureCountries();
@@ -627,6 +698,8 @@
   let storageListener = null;
   let refreshTimer = null;
   let ownPollTimer = null;
+  let countdownTimer = null;
+  let nextRefreshAt = 0; // timestamp of the next automatic battle refresh, for the header countdown
 
   const eff = () => featureEnabled && loggedIn;
 
@@ -647,15 +720,29 @@
     if (eff()) {
       ensurePanel();
       refreshChips();
-      if (!refreshTimer) refreshTimer = setInterval(() => scan(true), REFRESH_MS);
+      if (!refreshTimer) {
+        nextRefreshAt = Date.now() + REFRESH_MS;
+        refreshTimer = setInterval(() => { nextRefreshAt = Date.now() + REFRESH_MS; scan(true); }, REFRESH_MS);
+      }
+      if (!countdownTimer) countdownTimer = setInterval(updateCountdown, 1000);
+      updateCountdown();
       if (!ownPollTimer) {
-        ownPollTimer = setInterval(() => { if (lastRows.length) ensureOwnPositions(lastRows); }, OWN_POSITION_REFRESH_MS);
+        // The frequent 20s re-check only re-asks battles you're ACTUALLY fighting in (own position
+        // >= 1) — those are the only ones whose "You" damage moves. Battles you haven't entered (the
+        // vast majority of the list) never change, so re-polling all ~130 rows every 20s was pure
+        // wasted load; the full sweep across every row still happens once per 2-min scan cycle.
+        ownPollTimer = setInterval(() => {
+          if (!lastRows.length) return;
+          const fought = lastRows.filter((r) => { const o = ownByKey[rowKey(r)]; return o && o.position >= 1; });
+          if (fought.length) ensureOwnPositions(fought);
+        }, OWN_POSITION_REFRESH_MS);
       }
       scan();
     } else {
       removePanel();
       if (refreshTimer) { clearInterval(refreshTimer); refreshTimer = null; }
       if (ownPollTimer) { clearInterval(ownPollTimer); ownPollTimer = null; }
+      if (countdownTimer) { clearInterval(countdownTimer); countdownTimer = null; }
       scanSeq++; // cancel any in-flight scan
       ownByKey = {}; latestReqByKey = {}; lastRows = [];
     }
