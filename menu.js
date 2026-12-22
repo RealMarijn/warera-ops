@@ -26,6 +26,7 @@ function initSettings(root) {
     { el: root.getElementById("toggle-dmg"), key: "wdlEnabled", defaultOn: true },
     { el: root.getElementById("toggle-country-dmg"), key: "wdlCountryEnabled", defaultOn: true },
     { el: root.getElementById("toggle-spendable-regen"), key: "spendableRegenEnabled", defaultOn: true },
+    { el: root.getElementById("toggle-launcher"), key: "opsLauncherEnabled", defaultOn: true },
     // Off by default — a bigger visual change to the map than the others, opt-in.
     { el: root.getElementById("toggle-core-colors"), key: "coreColorsEnabled", defaultOn: false },
     // Off by default, same reasoning — also mutually exclusive with coreColorsEnabled above (see

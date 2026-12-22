@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "WarEra Ops",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "Adds extra stats, a live battle damage tracker, and map overlays (bases, bunkers, resistance, proxy countries) to WarEra.",
   "browser_specific_settings": {
     "gecko": {
@@ -10,6 +10,9 @@
         "required": ["authenticationInfo"],
         "optional": []
       }
+    },
+    "gecko_android": {
+      "strict_min_version": "142.0"
     }
   },
   "icons": {

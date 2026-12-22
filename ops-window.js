@@ -15,6 +15,10 @@
 //   });
 // A mounted tab stays mounted (its DOM kept, just hidden) while another tab is active or the window
 // is minimized; each feature decides for itself whether to keep working in the background then.
+//
+// On a narrow screen (phones: Firefox for Android, Orion on iOS) the same window switches to a
+// "compact" bottom-sheet layout with a floating launcher button — see COMPACT_MQ below. Tabs don't
+// need to know: they get a narrower pane that scrolls sideways when their content is wider.
 (function () {
   const ROOT_ID = "warera-ops-window";
   const K_VISIBLE = "opsWindowVisible";
@@ -26,6 +30,21 @@
   const TAB_ALIASES = { "craft-calc": "craft-advisor" };
   const migrateTabs = (ids) => [...new Set(ids.map((id) => TAB_ALIASES[id] || id))];
   const MIN_W = 380, MIN_H = 260;
+
+  // Phone layout ("compact"): on a narrow screen the window becomes a full-width bottom sheet
+  // (height adjustable via its grab bar, drag it far down to minimize), and a small floating
+  // launcher button opens it — on mobile browsers the extension's toolbar icon is buried in a menu.
+  const COMPACT_MQ = window.matchMedia("(max-width: 760px)");
+  const K_SHEET = "opsWindowSheetHeight";   // sheet height as a fraction of the viewport height
+  const K_LAUNCHER = "opsLauncherEnabled";  // Settings toggle, default on
+  const K_LAUNCHER_POS = "opsLauncherBottom"; // launcher distance from the bottom edge, px
+  const LAUNCHER_ID = "warera-ops-launcher";
+  const SHEET_MIN = 0.3, SHEET_MAX = 0.95, SHEET_DISMISS = 0.22;
+  let compact = COMPACT_MQ.matches;
+  let sheetFrac = 0.72;
+  let launcherEnabled = true;
+  let launcherBottom = 96;
+  let launcher = null;
 
   const PS = (window.WarEraOps && window.WarEraOps.PANEL_STYLE) || {
     radius: "4px", background: "rgba(16,17,20,0.98)", border: "1px solid rgba(255,255,255,0.14)",
@@ -102,6 +121,31 @@
     #${ROOT_ID} .ow-menu-item:hover { background: rgba(255,255,255,0.08); }
     #${ROOT_ID} .ow-menu-item.locked { opacity: .4; cursor: default; background: none; }
     #${ROOT_ID} .ow-menu-note { padding: 6px 10px; font-size: 11px; opacity: .55; max-width: 240px; }
+    #${ROOT_ID} .ow-grab { display: none; }
+
+    /* ── phone layout: bottom sheet ── */
+    #${ROOT_ID}.ow-compact { min-width: 0; min-height: 0; border-radius: 12px 12px 0 0; font-size: 13px;
+      box-shadow: 0 -6px 24px rgba(0,0,0,0.6); }
+    #${ROOT_ID}.ow-compact .ow-grab { display: block; position: absolute; top: 0; left: 0; right: 0; height: 14px;
+      z-index: 4; touch-action: none; cursor: ns-resize; }
+    #${ROOT_ID}.ow-compact .ow-grab::after { content: ""; position: absolute; left: 50%; top: 5px; width: 40px;
+      height: 4px; margin-left: -20px; border-radius: 2px; background: rgba(255,255,255,0.3); }
+    #${ROOT_ID}.ow-compact .ow-head { min-height: 50px; padding-top: 12px; cursor: default; }
+    #${ROOT_ID}.ow-compact .ow-logo { display: none; }
+    #${ROOT_ID}.ow-compact .ow-tab { padding: 0 8px 0 14px; font-size: 13px; }
+    #${ROOT_ID}.ow-compact .ow-tab-x { font-size: 17px; padding: 6px 7px; }
+    #${ROOT_ID}.ow-compact .ow-btn { width: 44px; font-size: 20px; }
+    #${ROOT_ID}.ow-compact .ow-spacer { min-width: 0; }
+    #${ROOT_ID}.ow-compact .ow-rz { display: none; }
+    #${ROOT_ID}.ow-compact .ow-pane { overflow: auto; padding: 10px 10px calc(10px + env(safe-area-inset-bottom, 0px));
+      overscroll-behavior: contain; -webkit-overflow-scrolling: touch; }
+    #${ROOT_ID}.ow-compact .ow-menu-item { padding: 11px 12px; }
+
+    #${LAUNCHER_ID} { position: fixed; right: 12px; width: 48px; height: 48px; border-radius: 50%;
+      display: none; align-items: center; justify-content: center; background: ${WIN_HEADER_BG};
+      border: 1px solid rgba(214,140,80,0.55); box-shadow: ${PS.shadow}; touch-action: none;
+      user-select: none; -webkit-user-select: none; cursor: pointer; -webkit-tap-highlight-color: transparent; }
+    #${LAUNCHER_ID} img { width: 28px; height: 28px; pointer-events: none; }
   `;
 
   function ensureRoot() {
@@ -116,6 +160,7 @@
     let logo = "";
     try { logo = `<img class="ow-logo" src="${esc(browser.runtime.getURL("icons/icon32.png"))}" alt="">`; } catch (_) {}
     root.innerHTML = `
+      <div class="ow-grab" data-grab title="Drag to resize — drag down to minimize"></div>
       <div class="ow-head" data-drag>
         ${logo}
         <div class="ow-tabs" data-tabs></div>
@@ -140,14 +185,110 @@
       const tab = e.target.closest("[data-tab]");
       if (tab) setActive(tab.getAttribute("data-tab"));
     });
-    document.addEventListener("mousedown", (e) => {
+    // pointerdown (not mousedown) so a tap outside closes the menu on touch screens too.
+    document.addEventListener("pointerdown", (e) => {
       const menu = root.querySelector(".ow-menu");
       if (menu && !menu.contains(e.target) && !e.target.closest("[data-plus]")) menu.remove();
     });
     makeDraggable();
     makeResizable();
+    makeSheetResizable();
     window.addEventListener("resize", () => { if (visible) applyRect(); });
+    COMPACT_MQ.addEventListener("change", (e) => {
+      compact = e.matches;
+      applyLayoutMode();
+      if (visible) applyRect();
+      updateLauncher();
+    });
+    applyLayoutMode();
     return root;
+  }
+
+  function applyLayoutMode() {
+    if (!root) return;
+    root.classList.toggle("ow-compact", compact);
+    root.querySelector("[data-minimize]").title = compact
+      ? "Minimize (tap the WarEra Ops button to reopen)"
+      : "Minimize (click the WarEra Ops toolbar icon to reopen)";
+  }
+
+  // ── phone layout: launcher button + sheet height ────────────────────────────────────────────────
+  function ensureLauncher() {
+    if (launcher) return launcher;
+    ensureRoot(); // injects the stylesheet the launcher's rules live in
+    launcher = document.createElement("div");
+    launcher.id = LAUNCHER_ID;
+    launcher.title = "WarEra Ops";
+    launcher.setAttribute("role", "button");
+    launcher.setAttribute("aria-label", "Open WarEra Ops");
+    try { launcher.innerHTML = `<img src="${esc(browser.runtime.getURL("icons/icon48.png"))}" alt="">`; } catch (_) {}
+    document.body.appendChild(launcher);
+    launcher.style.zIndex = root.style.zIndex || "2147483000";
+    // A tap opens the window; a vertical drag moves the button (so it never sits on top of game UI).
+    let press = null; // { y, bottom, moved }
+    launcher.addEventListener("pointerdown", (e) => {
+      press = { y: e.clientY, bottom: launcherBottom, moved: false };
+      launcher.setPointerCapture(e.pointerId);
+      e.preventDefault();
+    });
+    launcher.addEventListener("pointermove", (e) => {
+      if (!press) return;
+      const dy = e.clientY - press.y;
+      if (!press.moved && Math.abs(dy) < 6) return;
+      press.moved = true;
+      launcherBottom = Math.max(8, Math.min(window.innerHeight - 60, press.bottom - dy));
+      launcher.style.bottom = launcherBottom + "px";
+    });
+    const end = () => {
+      if (!press) return;
+      const { moved } = press;
+      press = null;
+      if (moved) browser.storage.local.set({ [K_LAUNCHER_POS]: launcherBottom });
+      else browser.storage.local.set({ [K_VISIBLE]: true });
+    };
+    launcher.addEventListener("pointerup", end);
+    launcher.addEventListener("pointercancel", () => { press = null; });
+    return launcher;
+  }
+  function updateLauncher() {
+    const show = stateLoaded && compact && launcherEnabled && !visible;
+    if (!show && !launcher) return;
+    ensureLauncher();
+    launcherBottom = Math.max(8, Math.min(window.innerHeight - 60, launcherBottom));
+    launcher.style.bottom = launcherBottom + "px";
+    launcher.style.display = show ? "flex" : "none";
+  }
+
+  // Drag the grab bar to set the sheet's height; release it near the bottom to minimize.
+  function makeSheetResizable() {
+    const grab = root.querySelector("[data-grab]");
+    let dragging = false;
+    grab.addEventListener("pointerdown", (e) => {
+      if (!compact) return;
+      dragging = true;
+      grab.setPointerCapture(e.pointerId);
+      e.preventDefault();
+    });
+    grab.addEventListener("pointermove", (e) => {
+      if (!dragging) return;
+      const frac = (window.innerHeight - e.clientY) / window.innerHeight;
+      root.style.height = Math.round(Math.max(0.12, Math.min(SHEET_MAX, frac)) * window.innerHeight) + "px";
+    });
+    const end = (e) => {
+      if (!dragging) return;
+      dragging = false;
+      const frac = (window.innerHeight - e.clientY) / window.innerHeight;
+      if (frac < SHEET_DISMISS) {
+        applyRect(); // restore the stored height, so it reopens at its usual size
+        browser.storage.local.set({ [K_VISIBLE]: false });
+        return;
+      }
+      sheetFrac = Math.max(SHEET_MIN, Math.min(SHEET_MAX, frac));
+      applyRect();
+      browser.storage.local.set({ [K_SHEET]: sheetFrac });
+    };
+    grab.addEventListener("pointerup", end);
+    grab.addEventListener("pointercancel", end);
   }
 
   // ── geometry ────────────────────────────────────────────────────────────────────────────────────
@@ -156,6 +297,15 @@
     return { left: Math.max(0, window.innerWidth - width - 16), top: 80, width, height: Math.min(560, window.innerHeight - 100) };
   }
   function applyRect() {
+    if (compact) {
+      // Bottom sheet: full width, docked to the bottom; only its height is the user's choice.
+      Object.assign(root.style, {
+        left: "0px", right: "0px", top: "auto", bottom: "0px", width: "100%",
+        height: Math.round(sheetFrac * window.innerHeight) + "px",
+      });
+      return;
+    }
+    root.style.right = root.style.bottom = "";
     if (!rect) rect = defaultRect();
     rect.width = Math.max(MIN_W, Math.min(rect.width, window.innerWidth));
     rect.height = Math.max(MIN_H, Math.min(rect.height, window.innerHeight));
@@ -174,7 +324,7 @@
     const head = root.querySelector("[data-drag]");
     let dragging = false, offX = 0, offY = 0;
     head.addEventListener("mousedown", (e) => {
-      if (e.button !== 0 || e.target.closest("[data-tab], [data-plus], [data-minimize], .ow-menu")) return;
+      if (compact || e.button !== 0 || e.target.closest("[data-tab], [data-plus], [data-minimize], .ow-menu")) return;
       dragging = true;
       offX = e.clientX - rect.left; offY = e.clientY - rect.top;
       e.preventDefault();
@@ -192,7 +342,7 @@
     let drag = null; // { dir, x, y, rect }
     root.addEventListener("mousedown", (e) => {
       const handle = e.target.closest("[data-resize]");
-      if (!handle || e.button !== 0) return;
+      if (compact || !handle || e.button !== 0) return;
       drag = { dir: handle.getAttribute("data-resize"), x: e.clientX, y: e.clientY, rect: { ...rect } };
       e.preventDefault();
     });
@@ -212,7 +362,9 @@
   }
 
   // ── minimize / restore animation (towards the toolbar icon, top-right of the browser) ──────────
+  // In the phone layout the sheet slides down instead, towards where the launcher button reappears.
   function iconOffset() {
+    if (compact) return "translateY(100%)";
     const cx = rect.left + rect.width / 2, cy = rect.top + rect.height / 2;
     return `translate(${window.innerWidth - 60 - cx}px, ${-40 - cy}px) scale(0.05)`;
   }
@@ -240,6 +392,7 @@
       root.style.display = "none";
     }
     updateShown();
+    updateLauncher();
   }
 
   // ── tabs ────────────────────────────────────────────────────────────────────────────────────────
@@ -286,7 +439,8 @@
     menu.innerHTML = (items || `<div class="ow-menu-note">All tabs are already open.</div>`) +
       (anyLocked ? `<div class="ow-menu-note">Locked tabs need a Discord login (Settings tab).</div>` : "");
     const plus = root.querySelector("[data-plus]");
-    menu.style.left = (plus.offsetLeft) + "px";
+    // Keep it on screen on a narrow (phone) window.
+    menu.style.left = Math.max(4, Math.min(plus.offsetLeft, root.clientWidth - 214)) + "px";
     menu.style.top = (plus.offsetTop + plus.offsetHeight + 2) + "px";
     menu.addEventListener("click", (e) => {
       const item = e.target.closest("[data-open]");
@@ -397,12 +551,16 @@
       if (next.join() !== openTabs.join()) { openTabs = next.slice(); reconcile(); }
     }
     if ("wopsRefreshToken" in changes || "wopsAccessToken" in changes) refreshAuth();
+    if (K_LAUNCHER in changes) { launcherEnabled = changes[K_LAUNCHER].newValue !== false; updateLauncher(); }
   });
 
-  browser.storage.local.get([K_VISIBLE, K_TABS, K_ACTIVE, K_RECT]).then(async (v) => {
+  browser.storage.local.get([K_VISIBLE, K_TABS, K_ACTIVE, K_RECT, K_SHEET, K_LAUNCHER, K_LAUNCHER_POS]).then(async (v) => {
     if (Array.isArray(v[K_TABS])) openTabs = migrateTabs(v[K_TABS]);
     activeTab = TAB_ALIASES[v[K_ACTIVE]] || v[K_ACTIVE] || null;
     rect = v[K_RECT] || null;
+    if (typeof v[K_SHEET] === "number") sheetFrac = Math.max(SHEET_MIN, Math.min(SHEET_MAX, v[K_SHEET]));
+    launcherEnabled = v[K_LAUNCHER] !== false;
+    if (typeof v[K_LAUNCHER_POS] === "number") launcherBottom = v[K_LAUNCHER_POS];
     await refreshAuth();
     stateLoaded = true;
     reconcile();

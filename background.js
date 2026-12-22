@@ -91,11 +91,33 @@ browser.action.onClicked.addListener(async (tab) => {
   const [existing] = await browser.tabs.query({ url: WARERA_APP + "*" });
   if (existing) {
     await browser.tabs.update(existing.id, { active: true });
-    await browser.windows.update(existing.windowId, { focused: true });
+    // No windows API on Firefox for Android (one window, tabs only).
+    if (browser.windows) await browser.windows.update(existing.windowId, { focused: true });
   } else {
     await browser.tabs.create({ url: WARERA_APP });
   }
 });
+
+// ── Host permissions check ──
+// MV3 host permissions are user-revocable in Firefox, and Firefox for Android neither shows a
+// pending grant nor lets the user edit grants in its add-ons manager — without app.warera.io the
+// content scripts simply never run there, with no visible reason. So if the grant is missing, open
+// grant.html, whose button asks for it (permissions.request needs a click in an extension page).
+const REQUIRED_ORIGINS = (browser.runtime.getManifest().host_permissions || []).slice();
+async function checkHostPermissions() {
+  try {
+    if (!browser.permissions || !REQUIRED_ORIGINS.length) return;
+    if (await browser.permissions.contains({ origins: REQUIRED_ORIGINS })) return;
+    const url = browser.runtime.getURL("grant.html");
+    const [open] = await browser.tabs.query({ url });
+    if (open) await browser.tabs.update(open.id, { active: true });
+    else await browser.tabs.create({ url });
+  } catch (err) {
+    console.warn("[WarEra Ops] host permission check failed", err);
+  }
+}
+browser.runtime.onInstalled.addListener(checkHostPermissions);
+browser.runtime.onStartup.addListener(checkHostPermissions);
 
 // ── Discord-login + token system (whitelist-gated access to our own backend) ──
 //

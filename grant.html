@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>WarEra Ops — one more step</title>
+    <link rel="icon" href="icons/icon32.png" />
+    <style>
+      body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+        background: rgb(12,18,20); color: #eef0f4; font: 15px/1.5 "Saira", system-ui, sans-serif; }
+      .box { max-width: 420px; padding: 28px 22px; text-align: center; }
+      img { width: 64px; height: 64px; }
+      h1 { font-size: 20px; margin: 12px 0 8px; }
+      p { opacity: .75; margin: 0 0 18px; }
+      button { font: inherit; font-weight: 700; font-size: 16px; padding: 12px 22px; border-radius: 8px; border: none;
+        background: rgb(214,140,80); color: #111; cursor: pointer; width: 100%; max-width: 320px; }
+      #status { margin-top: 16px; min-height: 1.5em; }
+      .ok { color: #3bb273; } .err { color: #ff9a9a; }
+    </style>
+  </head>
+  <body>
+    <div class="box">
+      <img src="icons/icon128.png" alt="" />
+      <h1>Allow WarEra Ops on WarEra</h1>
+      <p>WarEra Ops needs access to app.warera.io, the WarEra API and the WarEra Ops server to show its stats,
+        overlays and window. Your browser hasn't granted that yet.</p>
+      <button type="button" id="grant">Allow access</button>
+      <div id="status"></div>
+    </div>
+    <script src="browser-polyfill.js"></script>
+    <script src="grant.js"></script>
+  </body>
+</html>
