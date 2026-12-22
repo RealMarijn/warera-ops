@@ -21,7 +21,7 @@
   const K_TABS = "opsWindowTabs";
   const K_ACTIVE = "opsWindowActiveTab";
   const K_RECT = "opsWindowRect";
-  const DEFAULT_TABS = ["loot-sniper", "profit", "craft-advisor", "settings"];
+  const DEFAULT_TABS = ["loot-sniper", "profit", "craft-advisor", "craft-calc", "settings"];
   const MIN_W = 380, MIN_H = 260;
 
   const PS = (window.WarEraOps && window.WarEraOps.PANEL_STYLE) || {
