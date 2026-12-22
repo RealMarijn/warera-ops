@@ -21,7 +21,10 @@
   const K_TABS = "opsWindowTabs";
   const K_ACTIVE = "opsWindowActiveTab";
   const K_RECT = "opsWindowRect";
-  const DEFAULT_TABS = ["loot-sniper", "profit", "craft-advisor", "craft-calc", "settings"];
+  const DEFAULT_TABS = ["loot-sniper", "profit", "craft-advisor", "settings"];
+  // Tab ids that were renamed: a stored layout using the old id gets the new one.
+  const TAB_ALIASES = { "craft-calc": "craft-advisor" };
+  const migrateTabs = (ids) => [...new Set(ids.map((id) => TAB_ALIASES[id] || id))];
   const MIN_W = 380, MIN_H = 260;
 
   const PS = (window.WarEraOps && window.WarEraOps.PANEL_STYLE) || {
@@ -390,15 +393,15 @@
       if (next !== visible) applyVisible(next, true);
     }
     if (K_TABS in changes && Array.isArray(changes[K_TABS].newValue)) {
-      const next = changes[K_TABS].newValue;
+      const next = migrateTabs(changes[K_TABS].newValue);
       if (next.join() !== openTabs.join()) { openTabs = next.slice(); reconcile(); }
     }
     if ("wopsRefreshToken" in changes || "wopsAccessToken" in changes) refreshAuth();
   });
 
   browser.storage.local.get([K_VISIBLE, K_TABS, K_ACTIVE, K_RECT]).then(async (v) => {
-    if (Array.isArray(v[K_TABS])) openTabs = v[K_TABS];
-    activeTab = v[K_ACTIVE] || null;
+    if (Array.isArray(v[K_TABS])) openTabs = migrateTabs(v[K_TABS]);
+    activeTab = TAB_ALIASES[v[K_ACTIVE]] || v[K_ACTIVE] || null;
     rect = v[K_RECT] || null;
     await refreshAuth();
     stateLoaded = true;

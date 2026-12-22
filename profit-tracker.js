@@ -1,12 +1,11 @@
-// Profit features, all whitelist-gated (Discord login) and all computed by our backend (see
-// BACKEND_API.md: case-profit, craft-profit, craft-advisor):
+// Profit features, whitelist-gated (Discord login) and computed by our backend (see
+// BACKEND_API.md: case-profit, craft-profit):
 //
 //   * "Profit tracking" window tab — your own case-opening and crafting profit over a chosen window,
-//     with a per-rarity breakdown and a per-item details table.
-//   * "Craft advisor" window tab — expected profit/loss of crafting one item, per rarity, so you can
-//     see which rarity is worth crafting right now.
+//     with a per-rarity breakdown and a per-item details table (each item priced at its exact roll).
 //   * A "Profit" page inside WarEra itself, on your own profile's nav bar next to "Transac.", showing
-//     both of the above. WarEra (Next.js) owns its routes, so this isn't a real route: clicking the
+//     profit tracking plus the Craft advisor (craft-calc.js's view, via
+//     window.WarEraOps.renderCraftAdvisor). WarEra (Next.js) owns its routes, so this isn't a real route: clicking the
 //     cloned nav tab hides the page's content block (the element(s) right after the nav bar) and
 //     renders ours in its place; clicking any real nav tab, or navigating anywhere, restores it.
 //     Found structurally (relative to the real "Transac." link), never via WarEra's hashed classes.
@@ -58,12 +57,33 @@
     if (!code) return null;
     try { return browser.runtime.getURL(`assets/images/equipment/${String(code).replace(/\d+$/, "")}.png`); } catch (_) { return null; }
   }
-  function itemLabel(code) {
+  // `rarity` (optional) colors the item name like the game colors it.
+  function itemLabel(code, rarity) {
     if (!code) return "?";
     const base = String(code).replace(/\d+$/, "");
     const icon = equipmentIconUrl(code);
     const img = icon ? `<img src="${esc(icon)}" alt="" onerror="this.remove()" style="width:16px;height:16px;object-fit:contain;vertical-align:middle;margin-right:4px;">` : "";
-    return `${img}${esc(FAMILY_LABELS[base] || code)}`;
+    const color = rarity && RARITY_COLORS[rarity] ? ` style="color:${RARITY_COLORS[rarity]}"` : "";
+    return `${img}<span${color}>${esc(FAMILY_LABELS[base] || code)}</span>`;
+  }
+
+  // The rolled stats of one item, e.g. {attack: 54, criticalChance: 6} -> "54 atk · 6% crit".
+  const STAT_LABELS = [
+    ["attack", "atk", ""], ["criticalChance", "crit", "%"], ["criticalDamages", "crit dmg", "%"],
+    ["armor", "armor", "%"], ["precision", "prec", "%"], ["dodge", "dodge", "%"],
+  ];
+  function statsLabel(skills) {
+    if (!skills || typeof skills !== "object") return "—";
+    const parts = [];
+    const known = new Set();
+    for (const [key, label, unit] of STAT_LABELS) {
+      known.add(key);
+      if (typeof skills[key] === "number") parts.push(`${skills[key]}${unit} ${label}`);
+    }
+    for (const [key, v] of Object.entries(skills)) {
+      if (!known.has(key) && typeof v === "number") parts.push(`${v} ${key}`);
+    }
+    return parts.length ? esc(parts.join(" · ")) : "—";
   }
 
   async function authedGet(path) {
@@ -114,14 +134,9 @@
     .wops-pt .pt-table td { background: rgba(255,255,255,0.045); padding: 5px 8px; font-variant-numeric: tabular-nums; }
     .wops-pt .pt-table tr td:first-child { border-radius: 4px 0 0 4px; }
     .wops-pt .pt-table tr td:last-child { border-radius: 0 4px 4px 0; }
-    .wops-pt .pt-table tr.click { cursor: pointer; }
-    .wops-pt .pt-table tr.click:hover td { background: rgba(255,255,255,0.08); }
-    .wops-pt .pt-table tr.best td { background: rgba(59,178,115,0.14); }
-    .wops-pt .pt-table tr.sub td { background: rgba(255,255,255,0.02); font-size: 11px; }
     .wops-pt .pt-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; vertical-align: middle; }
-    .wops-pt .pt-badge { font-size: 9.5px; font-weight: 700; letter-spacing: .3px; padding: 1px 6px; border-radius: 999px;
-      background: rgba(59,178,115,0.25); color: #7fe0ab; margin-left: 6px; }
     .wops-pt .pt-muted { opacity: 0.55; }
+    .wops-pt .pt-table td.pt-stats { font-size: 11px; color: rgba(238,240,244,0.75); white-space: nowrap; }
     #${PAGE_ID} { padding-top: 16px; }
     #${PAGE_ID} .pt-page-card { background: rgb(14,20,22); border-radius: 6px; padding: 14px 16px; }
     #${PAGE_ID} .pt-page-card + .pt-page-card { margin-top: 14px; }
@@ -174,7 +189,7 @@
   function detailsTableHTML(rows, kind) {
     return `<table class="pt-table">
       <thead><tr>
-        <th>When</th>${kind === "case" ? "<th>Case</th>" : ""}<th>Item</th><th>Rarity</th>
+        <th>When</th><th>Item</th><th>Stats</th><th>Rarity</th>
         <th class="r">Cost</th><th class="r">Value</th><th class="r">Profit</th>
       </tr></thead>
       <tbody>${rows.map((row) => {
@@ -182,8 +197,8 @@
         const profit = (row.value || 0) - (row.cost || 0);
         return `<tr>
           <td class="pt-muted">${esc(relativeTime(row.at))}</td>
-          ${kind === "case" ? `<td>${esc(row.case)}</td>` : ""}
-          <td>${itemLabel(row.item)}</td>
+          <td>${itemLabel(row.item, row.rarity)}</td>
+          <td class="pt-stats">${statsLabel(row.skills)}</td>
           <td style="color:${RARITY_COLORS[row.rarity || "Unknown"]}">${esc(row.rarity || "—")}</td>
           <td class="r">${row.cost == null ? "—" : formatMoney(row.cost)}</td>
           <td class="r">${row.value == null ? "—" : formatMoney(row.value)}</td>
@@ -293,84 +308,6 @@
     wireSection(root, { kind: "craft", path: "craft-profit", countLabel: "crafts" });
   }
 
-  // ── Craft advisor view ──────────────────────────────────────────────────────────────────────────
-  function advisorHTML(data) {
-    const rarities = data.rarities || [];
-    const priced = rarities.filter((r) => typeof r.expectedProfit === "number");
-    const best = priced.length ? priced.reduce((a, b) => (b.expectedProfit > a.expectedProfit ? b : a)) : null;
-    const rows = rarities.slice().reverse().map((r) => {
-      const isBest = best && r.rarity === best.rarity;
-      const sub = (r.items || []).map((it) => `<tr class="sub" data-sub="${esc(r.rarity)}" style="display:none;">
-        <td style="padding-left:22px;">${itemLabel(it.code)}</td>
-        <td class="r pt-muted">${Math.round(it.chance * 1000) / 10}% chance</td>
-        <td class="r">${it.price == null ? "—" : formatMoney(it.price)}</td>
-        <td class="r pt-muted" colspan="2">${it.samples} sale${it.samples === 1 ? "" : "s"}</td>
-      </tr>`).join("");
-      return `<tr class="click${isBest ? " best" : ""}" data-rarity="${esc(r.rarity)}" title="Click to see each possible item">
-        <td><span class="pt-dot" style="background:${RARITY_COLORS[r.rarity]}"></span>${esc(r.rarity)}${isBest ? `<span class="pt-badge">BEST</span>` : ""}</td>
-        <td class="r">${formatMoney(r.cost)}<div class="pt-muted" style="font-size:10px;">${r.scrap} scrap · ${r.steel} steel</div></td>
-        <td class="r">${formatMoney(r.expectedValue)}${r.partial ? ` <span class="pt-muted" title="Some items had no recent sales — averaged over the priced ones only">*</span>` : ""}</td>
-        <td class="r ${signCls(r.expectedProfit)}" style="font-weight:700;">${formatMoney(r.expectedProfit)}</td>
-        <td class="r ${signCls(r.margin)}">${typeof r.margin === "number" ? (r.margin * 100).toFixed(1) + "%" : "—"}</td>
-      </tr>${sub}`;
-    }).join("");
-    return `
-      <table class="pt-table">
-        <thead><tr><th>Rarity</th><th class="r">Cost</th><th class="r">Expected value</th><th class="r">Expected profit</th><th class="r">Margin</th></tr></thead>
-        <tbody>${rows}</tbody>
-      </table>
-      <div class="pt-note">
-        Cost = scrap (${formatMoney(data.scrapPrice)} each) + steel (${formatMoney(data.steelPrice)} each) at today's lowest sell orders.
-        Expected value = median sale price over the last ${esc(data.lookbackDays)} days of each item the craft can turn into,
-        weighted by how often it comes out (the weapon ~2× as often as each armor piece, measured from real crafts).
-        Tier-level prices (rolled stats not considered); market fees not included.
-      </div>`;
-  }
-
-  function renderCraftAdvisor(container) {
-    ensureStyles();
-    const root = document.createElement("div");
-    root.className = "wops-pt";
-    root.innerHTML = `
-      <div class="pt-section">
-        <div class="pt-section-title">Which rarity should I craft?</div>
-        <div class="pt-section-hint">Expected profit or loss of crafting one item, per rarity, at current market prices. Click a rarity for its possible items.</div>
-        <div class="pt-controls"><button type="button" class="pt-btn" data-refresh>Refresh</button></div>
-        <div class="pt-result" data-result></div>
-      </div>`;
-    container.appendChild(root);
-    const resultEl = root.querySelector("[data-result]");
-    const btn = root.querySelector("[data-refresh]");
-    let loaded = false;
-    let busy = false;
-
-    async function load() {
-      if (busy) return;
-      busy = true;
-      btn.disabled = true;
-      if (!loaded) resultEl.innerHTML = `<span class="pt-muted">Loading…</span>`;
-      try {
-        resultEl.innerHTML = advisorHTML(await authedGet("/api/ext/craft-advisor"));
-        loaded = true;
-      } catch (err) {
-        resultEl.innerHTML = `<span class="error">${esc(errorText(err))}</span>`;
-      } finally {
-        busy = false;
-        btn.disabled = false;
-      }
-    }
-    btn.addEventListener("click", load);
-    resultEl.addEventListener("click", (e) => {
-      const row = e.target.closest("tr[data-rarity]");
-      if (!row) return;
-      const rarity = row.getAttribute("data-rarity");
-      resultEl.querySelectorAll("tr[data-sub]").forEach((tr) => {
-        if (tr.getAttribute("data-sub") === rarity) tr.style.display = tr.style.display === "none" ? "" : "none";
-      });
-    });
-    return { loadOnce: () => { if (!loaded) load(); } };
-  }
-
   // ── window tabs ─────────────────────────────────────────────────────────────────────────────────
   opsWindow.registerTab({
     id: "profit",
@@ -378,16 +315,6 @@
     gated: true,
     mount(el) { renderProfitView(el); },
     unmount() {},
-  });
-
-  let advisorTab = null;
-  opsWindow.registerTab({
-    id: "craft-advisor",
-    title: "Craft advisor",
-    gated: true,
-    mount(el) { advisorTab = renderCraftAdvisor(el); },
-    unmount() { advisorTab = null; },
-    onShow() { if (advisorTab) advisorTab.loadOnce(); }, // fetch lazily, the first time it's actually looked at
   });
 
   // ── in-game "Profit" page on your own profile's nav bar ─────────────────────────────────────────
@@ -489,7 +416,13 @@
       <div class="pt-page-card"><div class="pt-page-title wops-pt">Craft advisor</div><div data-advisor></div></div>`;
     block.navBlock.after(pageEl);
     renderProfitView(pageEl.querySelector("[data-profit]"));
-    renderCraftAdvisor(pageEl.querySelector("[data-advisor]")).loadOnce();
+    // craft-calc.js loads after this file; by the time the page is opened it has registered its view.
+    const advisorEl = pageEl.querySelector("[data-advisor]");
+    if (typeof window.WarEraOps.renderCraftAdvisor === "function") {
+      window.WarEraOps.renderCraftAdvisor(advisorEl).loadOnce();
+    } else {
+      advisorEl.closest(".pt-page-card").remove();
+    }
 
     // Any real nav click (capture phase, so before Next.js handles it) or route change ends the page.
     const onNavClick = (e) => {

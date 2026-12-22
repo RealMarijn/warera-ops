@@ -1,22 +1,25 @@
-// "Craft calc" window tab — client-side, no login needed (unlike the backend-driven "Craft advisor").
+// "Craft advisor" window tab (file name kept from when it was called "Craft calc") — works without
+// login; logged-in (Discord-whitelisted) users get per-roll market prices from our backend.
 //
 // For each rarity it shows whether crafting one item is worth it right now, straight from the live
-// market. One craft yields one item: the tier's weapon (30%) or one of the 5 gear pieces (14% each).
+// market. One craft yields one item: the tier's weapon (30%) or one of the 5 gear pieces (14% each)
+// — matches 20,000 measured real crafts (weapon 29.6%).
 //
 //   expected value = 0.30·value(weapon) + 0.14·Σ value(5 gear pieces)
 //   cost           = scraps·scrapPrice + steel·steelPrice      (recipe is fixed per rarity)
 //   expected profit = expected value − cost        ROI = expected profit / cost
 //
-// Data (both public tRPC, no auth, host fallback api2…api6):
-//   • item value  = gameStat.getEquipmentAvgByCode({itemCode})  — WarEra's own per-code average
-//     (validated to ≈ the uniform average of the per-stat market floors, and to match the game's
-//     "current value" tooltip), so it already folds in the item's stat-roll range. One batched request
-//     covers all 36 item codes.
+// Data:
+//   • item value, logged in = our backend's /api/ext/craft-advisor items[].price: the website
+//     builder's per-roll market price averaged over every roll the item can come out with (crafted
+//     rolls are uniform per stat — see BACKEND_API.md). Cached server-side 5 min.
+//   • item value, otherwise (or if the backend fails) = gameStat.getEquipmentAvgByCode({itemCode}),
+//     WarEra's own per-code average (≈ the game's "current value" tooltip). Public tRPC, one batched
+//     request for all 36 codes, host fallback api2…api6.
 //   • scrap/steel = tradingOrder.getTopOrdersPerItemCode({itemCodes:["scraps","steel"]}) → cheapest
-//     open sell order (what you'd actually pay to buy the resources).
+//     open sell order (what you'd actually pay to buy the resources). Market sell fee not included.
 //
-// This matches WarEra's own backend Craft advisor closely (costs ~identical; value a touch higher
-// because this uses the live current average rather than a 16-day median). Market sell fee not included.
+// Also renders inside the in-game "Profit" page (profit-tracker.js) via window.WarEraOps.renderCraftAdvisor.
 (function () {
   const opsWindow = window.WarEraOps.opsWindow;
   const API_HOSTS = ["api2", "api3", "api4", "api5", "api6"];
@@ -100,14 +103,32 @@
     throw lastErr ?? new Error("all hosts failed");
   }
 
+  // code → per-roll-averaged price from our backend, or null when logged out / unavailable.
+  async function serverPrices() {
+    if (!opsWindow.isLoggedIn()) return null;
+    try {
+      const data = await browser.runtime.sendMessage({
+        type: "WARERA_OPS_AUTHED_FETCH", path: "/api/ext/craft-advisor", method: "GET",
+      });
+      const map = {};
+      for (const r of (data && data.rarities) || []) {
+        for (const it of r.items || []) if (typeof it.price === "number") map[it.code] = it.price;
+      }
+      return Object.keys(map).length ? map : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
   async function compute() {
     const codes = [];
     for (const r of RARITIES) { codes.push(weaponCode(r.tier)); gearCodes(r.tier).forEach((c) => codes.push(c)); }
-    const [avg, res] = await Promise.all([batchEquipmentAvg(codes), resourcePrices()]);
+    const [avg, res, server] = await Promise.all([batchEquipmentAvg(codes), resourcePrices(), serverPrices()]);
+    const priceOf = (c) => (server && typeof server[c] === "number" ? server[c] : avg[c] || 0);
     const rows = RARITIES.map((r) => {
       const wCode = weaponCode(r.tier);
-      const wVal = avg[wCode] || 0;
-      const gear = gearCodes(r.tier).map((c) => ({ code: c, value: avg[c] || 0 }));
+      const wVal = priceOf(wCode);
+      const gear = gearCodes(r.tier).map((c) => ({ code: c, value: priceOf(c) }));
       const gearSum = gear.reduce((a, g) => a + g.value, 0);
       const [scraps, steel] = RECIPE[r.tier];
       const cost = scraps * res.scrap + steel * res.steel;
@@ -117,7 +138,7 @@
       const items = [{ code: wCode, value: wVal, chance: P_WEAPON }, ...gear.map((g) => ({ ...g, chance: P_GEAR }))];
       return { ...r, scraps, steel, cost, expectedValue, expectedProfit, roi, items };
     });
-    return { rows, res };
+    return { rows, res, perRoll: !!server };
   }
 
   // ── view ──────────────────────────────────────────────────────────────────
@@ -125,7 +146,7 @@
 
   // The "how is this number made" block — swaps between the EV and ROI definition,
   // and plugs in the real figures of the top-ranked rarity so it reads as a worked example.
-  function formulaHTML(best, metric) {
+  function formulaHTML(best, metric, perRoll) {
     if (!best) return "";
     const weapon = best.items[0].value;
     const gearSum = best.items.slice(1).reduce((a, it) => a + it.value, 0);
@@ -138,7 +159,7 @@
     }
     return `<div class="cc-formula">
       <div class="cc-formula-head">Expected profit (EV) = expected value − craft cost</div>
-      <div class="cc-formula-sub">Expected value = 30% × weapon price + 14% × each of the 5 gear prices (per-code market average). Cost = scraps × scrap price + steel × steel price.</div>
+      <div class="cc-formula-sub">Expected value = 30% × weapon price + 14% × each of the 5 gear prices (${perRoll ? "each averaged over every roll it can come out with" : "per-code market average"}). Cost = scraps × scrap price + steel × steel price.</div>
       <div class="cc-formula-ex"><span class="cc-dot" style="background:${best.color}"></span><b>${esc(best.name)}</b>: 0.30×${money(weapon)} + 0.14×${money(gearSum)} − ${money(best.cost)} = <b class="${signCls(best.expectedProfit)}">${money(best.expectedProfit)}</b></div>
     </div>`;
   }
@@ -165,13 +186,16 @@
           <td class="r ${signCls(r.roi)}${roiA}">${fmtPct(r.roi)}</td>
         </tr>${sub}`;
     }).join("");
-    return `${formulaHTML(sorted[0], metric)}
+    return `${formulaHTML(sorted[0], metric, data.perRoll)}
       <table class="cc-table">
         <thead><tr><th>Rarity</th><th class="r">Cost</th><th class="r">Exp. value</th><th class="r${profA}">Exp. profit</th><th class="r${roiA}">ROI</th></tr></thead>
         <tbody>${body}</tbody>
       </table>
       <div class="cc-note">
-        Values = WarEra's current market average per item code; resource cost = cheapest sell order
+        ${data.perRoll
+          ? "Values = each item's price averaged over every roll it can come out with (rolls are equally likely), from the same per-roll market prices as the WarEra Ops website builder (recent sales, high end)."
+          : "Values = WarEra's current market average per item code." + (opsWindow.isLoggedIn() ? "" : " Log in with Discord in the Settings tab for prices per roll.")}
+        Resource cost = cheapest sell order
         (scrap ${money(data.res.scrap)}, steel ${money(data.res.steel)}). Market sell fee not included.
         Sorted by ${metric === "roi" ? "ROI" : "expected profit"}.
       </div>`;
@@ -276,6 +300,7 @@
 
     return {
       loadOnce() { if (!lastData && !busy) load(); },
+      reload() { if (lastData && !busy) load(); }, // e.g. after login/logout: switch pricing source
       startAuto() { if (!timer) timer = setInterval(() => { if (!busy) load(); }, REFRESH_MS); },
       stopAuto() { if (timer) { clearInterval(timer); timer = null; } },
     };
@@ -283,12 +308,16 @@
 
   let ctl = null;
   opsWindow.registerTab({
-    id: "craft-calc",
-    title: "Craft calc",
-    gated: false, // client-side, live market — no Discord/whitelist needed
+    id: "craft-advisor", // replaced the old backend-only "Craft advisor" tab; same id keeps users' tab layout
+    title: "Craft advisor",
+    gated: false, // works without login (WarEra's averages); logged-in users get per-roll prices
     mount(el) { ctl = render(el); },
     unmount() { if (ctl) ctl.stopAuto(); ctl = null; },
     onShow() { if (ctl) { ctl.loadOnce(); ctl.startAuto(); } },
     onHide() { if (ctl) ctl.stopAuto(); },
   });
+  opsWindow.onAuthChange(() => { if (ctl) ctl.reload(); });
+
+  // For the in-game "Profit" page (profit-tracker.js).
+  window.WarEraOps.renderCraftAdvisor = render;
 })();

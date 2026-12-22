@@ -11,8 +11,13 @@
 //     { itemCode } → { result: { data: <number> } } — exactly the "Current value" in each item's
 //     hover tooltip. It's public, and tRPC lets us ask for every distinct code in ONE batched
 //     request. Sum per item instance → the total.
+//   • When the user is logged in (Discord whitelist) and a recap item carries its rolled stats
+//     (item.skills), that item is priced at its EXACT roll instead, by our backend's
+//     /api/ext/equipment-prices (the website builder's per-roll market prices — a well-rolled item
+//     is worth more than the per-code average). The badge tooltip says which pricing was used.
 //
-// Fail soft: if the recap/values can't be fetched (logged out, network), show nothing.
+// Fail soft: if the recap/values can't be fetched (logged out, network), show nothing; if only our
+// backend fails, every item keeps WarEra's average.
 (function () {
   const FEATURE_KEY = "expectedLootValueEnabled";
   const MARKER = "data-warera-ops-loot-value"; // on the title, marks a modal instance as handled
@@ -91,6 +96,27 @@
     throw lastErr ?? new Error("all hosts failed");
   }
 
+  // Per-roll prices from our backend (the website builder's market tables, POST
+  // /api/ext/equipment-prices — see BACKEND_API.md) for items that carry their rolled stats.
+  // Whitelist-gated: returns NOT_LOGGED_IN when logged out, null when no item has stats or the
+  // request fails — the caller then keeps WarEra's per-code average for every item.
+  const NOT_LOGGED_IN = "not_logged_in";
+  async function fetchRollPrices(items) {
+    const hasSkills = (it) => it.skills && typeof it.skills === "object" && Object.keys(it.skills).length > 0;
+    if (!items.some(hasSkills)) return null;
+    try {
+      const res = await browser.runtime.sendMessage({
+        type: "WARERA_OPS_AUTHED_FETCH",
+        path: "/api/ext/equipment-prices",
+        method: "POST",
+        body: { items: items.map((it) => ({ code: it.code, skills: hasSkills(it) ? it.skills : {} })) },
+      });
+      return Array.isArray(res && res.prices) ? res.prices : null;
+    } catch (err) {
+      return err && (err.code === NOT_LOGGED_IN || /not_logged_in/.test(String(err.message))) ? NOT_LOGGED_IN : null;
+    }
+  }
+
   // ── DOM ───────────────────────────────────────────────────────────────────
   // The modal is a body-level portal; its title is a leaf element reading exactly "Expected loot".
   function findTitle() {
@@ -139,17 +165,29 @@
     badge.title = "Summing each item's current value…";
     try {
       const recap = await wareraFetch("battleLootSummary.getMyActiveRecap", {}, true);
-      const items = (recap && recap.expectedItems) || [];
-      const codes = items.map((it) => it.item && it.item.code).filter(Boolean);
+      const items = ((recap && recap.expectedItems) || []).map((it) => it && it.item).filter((it) => it && it.code);
+      const codes = items.map((it) => it.code);
       if (!title.isConnected) return; // modal closed mid-request
       if (!codes.length) { title.removeAttribute(MARKER); document.getElementById(BADGE_ID)?.remove(); return; }
-      const valByCode = await fetchValueMap(Array.from(new Set(codes)));
+      const [valByCode, rollPrices] = await Promise.all([
+        fetchValueMap(Array.from(new Set(codes))),
+        fetchRollPrices(items),
+      ]);
       if (!title.isConnected) return;
-      let total = 0;
-      for (const code of codes) total += valByCode[code] || 0;
+      let total = 0, byRoll = 0;
+      items.forEach((it, i) => {
+        const p = rollPrices && rollPrices[i];
+        if (p && p.source === "roll" && typeof p.value === "number") { total += p.value; byRoll += 1; }
+        else total += valByCode[it.code] || 0;
+      });
       title.setAttribute(MARKER, "done");
       setBadge(badge, fmtValue(total));
-      badge.title = `Total current value of all ${codes.length} expected loot items`;
+      badge.title = byRoll === codes.length
+        ? `Total value of all ${codes.length} expected loot items, each priced at its exact rolled stats (WarEra Ops market prices)`
+        : byRoll > 0
+          ? `Total value of all ${codes.length} expected loot items: ${byRoll} priced at their exact rolled stats, the rest at WarEra's average value`
+          : `Total current value of all ${codes.length} expected loot items (WarEra's average value per item type)` +
+            (rollPrices === NOT_LOGGED_IN ? " — log in with Discord in the WarEra Ops settings for prices per exact roll" : "");
     } catch (e) {
       console.warn("[WarEra Ops] expected-loot-value failed", e);
       title.removeAttribute(MARKER); // let a later mutation retry
