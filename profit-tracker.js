@@ -57,12 +57,19 @@
     if (!code) return null;
     try { return browser.runtime.getURL(`assets/images/equipment/${String(code).replace(/\d+$/, "")}.png`); } catch (_) { return null; }
   }
+  // Hide an item icon that fails to load. Done with one listener rather than an inline
+  // onerror="..." attribute: WarEra's Content-Security-Policy blocks inline handlers, so every
+  // re-render logged a CSP error (and sent the site a violation report) for each icon.
+  document.addEventListener("error", (e) => {
+    const t = e.target;
+    if (t && t.tagName === "IMG" && t.classList && t.classList.contains("wops-ico")) t.remove();
+  }, true);
   // `rarity` (optional) colors the item name like the game colors it.
   function itemLabel(code, rarity) {
     if (!code) return "?";
     const base = String(code).replace(/\d+$/, "");
     const icon = equipmentIconUrl(code);
-    const img = icon ? `<img src="${esc(icon)}" alt="" onerror="this.remove()" style="width:16px;height:16px;object-fit:contain;vertical-align:middle;margin-right:4px;">` : "";
+    const img = icon ? `<img class="wops-ico" src="${esc(icon)}" alt="" style="width:16px;height:16px;object-fit:contain;vertical-align:middle;margin-right:4px;">` : "";
     const color = rarity && RARITY_COLORS[rarity] ? ` style="color:${RARITY_COLORS[rarity]}"` : "";
     return `${img}<span${color}>${esc(FAMILY_LABELS[base] || code)}</span>`;
   }
