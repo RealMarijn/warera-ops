@@ -5,7 +5,7 @@
   "description": "Adds extra stats, a live battle damage tracker, and map overlays (bases, bunkers, resistance, proxy countries) to WarEra.",
   "browser_specific_settings": {
     "gecko": {
-      "id": "warera-ops@realmarijn.github.io",
+      "id": "warera-ops@local.extension",
       "data_collection_permissions": {
         "required": ["authenticationInfo"],
         "optional": []
