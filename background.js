@@ -103,11 +103,17 @@ browser.action.onClicked.addListener(async (tab) => {
 // pending grant nor lets the user edit grants in its add-ons manager — without app.warera.io the
 // content scripts simply never run there, with no visible reason. So if the grant is missing, open
 // grant.html, whose button asks for it (permissions.request needs a click in an extension page).
+// At most once per extension version, though: someone who deliberately limited site access (Chrome's
+// "On click" / "On specific sites", or removing it in Firefox) shouldn't get this tab at every start.
 const REQUIRED_ORIGINS = (browser.runtime.getManifest().host_permissions || []).slice();
+const GRANT_PROMPT_KEY = "grantPromptVersion"; // version the access page was last opened for
 async function checkHostPermissions() {
   try {
     if (!browser.permissions || !REQUIRED_ORIGINS.length) return;
     if (await browser.permissions.contains({ origins: REQUIRED_ORIGINS })) return;
+    const version = browser.runtime.getManifest().version;
+    if ((await browser.storage.local.get(GRANT_PROMPT_KEY))[GRANT_PROMPT_KEY] === version) return;
+    await browser.storage.local.set({ [GRANT_PROMPT_KEY]: version });
     const url = browser.runtime.getURL("grant.html");
     const [open] = await browser.tabs.query({ url });
     if (open) await browser.tabs.update(open.id, { active: true });
