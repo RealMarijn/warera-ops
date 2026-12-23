@@ -21,6 +21,10 @@
 //
 // Returns { show, hide } so the embedding tab can pause the server-connection poll while hidden.
 function initSettings(root) {
+  const versionEl = root.getElementById("ops-version");
+  if (versionEl) {
+    try { versionEl.textContent = "v" + browser.runtime.getManifest().version; } catch (_) {}
+  }
   const toggles = [
     { el: root.getElementById("toggle-stats"), key: "warera-ops-enabled", defaultOn: true },
     { el: root.getElementById("toggle-dmg"), key: "wdlEnabled", defaultOn: false },
