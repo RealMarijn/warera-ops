@@ -32,6 +32,7 @@ A browser extension (Firefox and Chrome, Manifest V3) that adds extra stats, a l
 
 - **Profile pages** — extra ranking tiles: Elite cases opened, Health, Hunger, Damage Today (whitelist-gated). Hover the elite cases tile for a loot rarity breakdown, or the Damage Today tile for the last 7 game days.
 - **Inventory page** — "Export JSON" button next to Craft/Dismantle, for your full items and equipment.
+- **Craft advisor** (window tab) — per rarity, the expected profit and ROI of crafting one item at today's market prices (per-roll prices when logged in). Below it, **Plan a craft run**: pick a rarity and a gold budget; your scraps, steel, gold and market tax are filled in from the game, and it shows how many you can craft, what to buy, the likely profit with a likely range, and the chance of ending in profit (simulated, rolls included when logged in).
 - **Top HUD, while debuffed** — a small pill next to the debuff countdown showing how much HP/Hunger you can spend right now and still regen back to full before the debuff ends.
 
 ### Country & MU

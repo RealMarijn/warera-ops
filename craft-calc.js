@@ -19,6 +19,19 @@
 //   • scrap/steel = tradingOrder.getTopOrdersPerItemCode({itemCodes:["scraps","steel"]}) → cheapest
 //     open sell order (what you'd actually pay to buy the resources). Market sell fee not included.
 //
+// "Plan a craft run" (below the table): pick a rarity and a gold budget; your scrap/steel stock,
+// gold and market tax are filled in from the game (all editable). It works out how many items you
+// can craft, what to buy, and — by simulating the run — the likely profit, a likely range and the
+// chance of ending in profit:
+//   • stock + gold = inventory.getById({}) (your own inventory, cookie-auth) → items.basics.scraps/steel, money
+//   • market tax   = your country's taxes.market (user.getUserLite → country.getCountryById). In WarEra the
+//     BUYER pays it on top of the seller's price ("Every price here is what you pay, tax included"),
+//     so it's added to what you buy, and selling the crafted items brings in their full price.
+//   • order depth  = tradingOrder.getTopOrders({itemCode}) — warns when you'd buy more than is listed
+//     at that price.
+//   • spread       = logged in: 21 roll-price quantiles per item from /api/ext/craft-advisor (every roll is
+//     equally likely); logged out: only which item you get varies (each priced at its average).
+//
 // Also renders inside the in-game "Profit" page (profit-tracker.js) via window.WarEraOps.renderCraftAdvisor.
 (function () {
   const opsWindow = window.WarEraOps.opsWindow;
@@ -103,8 +116,11 @@
     throw lastErr ?? new Error("all hosts failed");
   }
 
+  // code → roll-price quantiles (0%..100%), filled by serverPrices() when the backend sends them.
+  let quantilesByCode = {};
   // code → per-roll-averaged price from our backend, or null when logged out / unavailable.
   async function serverPrices() {
+    quantilesByCode = {};
     if (!opsWindow.isLoggedIn()) return null;
     try {
       const data = await browser.runtime.sendMessage({
@@ -112,7 +128,11 @@
       });
       const map = {};
       for (const r of (data && data.rarities) || []) {
-        for (const it of r.items || []) if (typeof it.price === "number") map[it.code] = it.price;
+        for (const it of r.items || []) {
+          if (typeof it.price !== "number") continue;
+          map[it.code] = it.price;
+          if (Array.isArray(it.quantiles) && it.quantiles.length >= 2) quantilesByCode[it.code] = it.quantiles;
+        }
       }
       return Object.keys(map).length ? map : null;
     } catch (e) {
@@ -138,7 +158,169 @@
       const items = [{ code: wCode, value: wVal, chance: P_WEAPON }, ...gear.map((g) => ({ ...g, chance: P_GEAR }))];
       return { ...r, scraps, steel, cost, expectedValue, expectedProfit, roi, items };
     });
-    return { rows, res, perRoll: !!server };
+    return { rows, res, perRoll: !!server, quantiles: quantilesByCode };
+  }
+
+  // ── craft-run planner: your own numbers ───────────────────────────────────
+  // Cookie-auth tRPC straight from the content script (like expected-loot-value.js), host fallback.
+  async function wareraAuthed(proc, input) {
+    let lastErr;
+    for (const host of API_HOSTS) {
+      try {
+        const res = await fetch(`https://${host}.warera.io/trpc/${proc}`, {
+          method: "POST", headers: { "Content-Type": "application/json" }, credentials: "include",
+          body: JSON.stringify(input),
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const j = await res.json();
+        return j?.result?.data ?? j;
+      } catch (e) { lastErr = e; }
+    }
+    throw lastErr ?? new Error("all hosts failed");
+  }
+  async function publicApi(endpoint, params) {
+    const raw = await browser.runtime.sendMessage({ type: "WARERA_OPS_FETCH", endpoint, params });
+    return raw && raw.result ? raw.result.data : raw;
+  }
+  // { scraps, steel, gold } of the logged-in player, or null (not logged in to WarEra / failed).
+  async function myStock() {
+    try {
+      const inv = await wareraAuthed("inventory.getById", {});
+      const basics = (inv && inv.items && inv.items.basics) || {};
+      if (!inv || typeof inv !== "object") return null;
+      return { scraps: Number(basics.scraps) || 0, steel: Number(basics.steel) || 0, gold: Number(inv.money) || 0 };
+    } catch (_) { return null; }
+  }
+  // Your country's market tax in percent, or null when unknown.
+  async function myMarketTax() {
+    try {
+      const id = (await browser.storage.local.get("warEraOwnUserId")).warEraOwnUserId;
+      if (!id) return null;
+      const user = await publicApi("user.getUserLite", { userId: id });
+      const countryId = user && user.country;
+      if (!countryId) return null;
+      const country = await publicApi("country.getCountryById", { countryId });
+      const t = country && country.taxes && country.taxes.market;
+      return typeof t === "number" ? t : null;
+    } catch (_) { return null; }
+  }
+  // Cheapest sell orders [{ price, quantity }] (up to 10), cheapest first.
+  async function sellOrders(itemCode) {
+    try {
+      const d = await publicApi("tradingOrder.getTopOrders", { itemCode });
+      return ((d && d.sellOrders) || [])
+        .filter((o) => typeof o.price === "number" && typeof o.quantity === "number")
+        .sort((a, b) => a.price - b.price);
+    } catch (_) { return []; }
+  }
+
+  // ── craft-run planner: maths ──────────────────────────────────────────────
+  // Small seeded RNG so the simulated numbers don't jitter every time you change an input.
+  function rng(seed) {
+    let a = seed >>> 0;
+    return () => {
+      a = (a + 0x6d2b79f5) >>> 0;
+      let t = a;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+  // Value of one item at a random roll: interpolate its quantile function at u ∈ [0, 1).
+  function sampleValue(it, quantiles, u) {
+    const q = quantiles[it.code];
+    if (!q) return it.value;
+    const pos = u * (q.length - 1), lo = Math.floor(pos), hi = Math.min(lo + 1, q.length - 1);
+    return q[lo] + (q[hi] - q[lo]) * (pos - lo);
+  }
+  // Mean and variance of ONE craft's sale value (item type × roll), for the large-run shortcut.
+  function craftMoments(row, quantiles) {
+    let m1 = 0, m2 = 0;
+    const STEPS = 200;
+    for (const it of row.items) {
+      for (let k = 0; k < STEPS; k++) {
+        const v = sampleValue(it, quantiles, (k + 0.5) / STEPS);
+        m1 += it.chance * v / STEPS;
+        m2 += it.chance * v * v / STEPS;
+      }
+    }
+    return { mean: m1, sd: Math.sqrt(Math.max(0, m2 - m1 * m1)) };
+  }
+  // Inverse standard normal CDF (Acklam) and CDF, for the large-run normal approximation.
+  function normInv(p) {
+    const a = [-39.69683028665376, 220.9460984245205, -275.9285104469687, 138.357751867269, -30.66479806614716, 2.506628277459239];
+    const b = [-54.47609879822406, 161.5858368580409, -155.6989798598866, 66.80131188771972, -13.28068155288572];
+    const c = [-0.007784894002430293, -0.3223964580411365, -2.400758277161838, -2.549732539343734, 4.374664141464968, 2.938163982698783];
+    const d = [0.007784695709041462, 0.3224671290700398, 2.445134137142996, 3.754408661907416];
+    const q = p < 0.5 ? p : 1 - p;
+    let x;
+    if (q < 0.02425) {
+      const r = Math.sqrt(-2 * Math.log(q));
+      x = (((((c[0] * r + c[1]) * r + c[2]) * r + c[3]) * r + c[4]) * r + c[5]) / ((((d[0] * r + d[1]) * r + d[2]) * r + d[3]) * r + 1);
+      x = -x;
+    } else {
+      const r = q - 0.5, t = r * r;
+      x = (((((a[0] * t + a[1]) * t + a[2]) * t + a[3]) * t + a[4]) * t + a[5]) * r / (((((b[0] * t + b[1]) * t + b[2]) * t + b[3]) * t + b[4]) * t + 1);
+    }
+    return p < 0.5 ? x : -x;
+  }
+  function normCdf(z) { // Abramowitz–Stegun 7.1.26
+    const t = 1 / (1 + 0.3275911 * Math.abs(z) / Math.SQRT2);
+    const y = 1 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * Math.exp(-z * z / 2);
+    return z >= 0 ? (1 + y) / 2 : (1 - y) / 2;
+  }
+
+  const SIM_TRIALS = 4000, SIM_MAX_CRAFTS = 300; // above that, a normal approximation is exact enough
+  // inp: { row, budget, scrapPrice, steelPrice, haveScraps, haveSteel, taxPct }
+  function planRun(inp, quantiles) {
+    const { row } = inp;
+    const tax = 1 + Math.max(0, inp.taxPct || 0) / 100;
+    const buyCost = (n) =>
+      Math.max(0, n * row.scraps - inp.haveScraps) * inp.scrapPrice * tax +
+      Math.max(0, n * row.steel - inp.haveSteel) * inp.steelPrice * tax;
+    // Most crafts the budget allows (cost is non-decreasing in n → binary search).
+    let lo = 0, hi = 1;
+    while (buyCost(hi) <= inp.budget + 1e-9 && hi < 1e7) hi *= 2;
+    while (hi - lo > 1) { const mid = (lo + hi) >> 1; if (buyCost(mid) <= inp.budget + 1e-9) lo = mid; else hi = mid; }
+    const n = lo;
+    const needScraps = n * row.scraps, needSteel = n * row.steel;
+    const buyScraps = Math.max(0, needScraps - inp.haveScraps), buySteel = Math.max(0, needSteel - inp.haveSteel);
+    const cost = buyCost(n);
+    // Materials at what they're worth: bought ones at what you pay (incl. tax), your own at market price.
+    const ownUsedValue = Math.min(needScraps, inp.haveScraps) * inp.scrapPrice + Math.min(needSteel, inp.haveSteel) * inp.steelPrice;
+    const materials = cost + ownUsedValue;
+    const out = { n, needScraps, needSteel, buyScraps, buySteel, cost, left: inp.budget - cost, materials };
+    if (!n) return out;
+
+    let p10, p50, p90, pProfit, saleMedian;
+    if (n <= SIM_MAX_CRAFTS) {
+      const rand = rng(n * 7919 + row.tier * 104729);
+      const cum = []; let acc = 0;
+      for (const it of row.items) { acc += it.chance; cum.push(acc); }
+      const sales = new Float64Array(SIM_TRIALS);
+      for (let t = 0; t < SIM_TRIALS; t++) {
+        let sum = 0;
+        for (let k = 0; k < n; k++) {
+          const r = rand() * acc;
+          let i = 0; while (i < cum.length - 1 && r > cum[i]) i++;
+          sum += sampleValue(row.items[i], quantiles, rand());
+        }
+        sales[t] = sum;
+      }
+      sales.sort();
+      const at = (p) => sales[Math.min(SIM_TRIALS - 1, Math.floor(p * SIM_TRIALS))];
+      saleMedian = at(0.5);
+      p10 = at(0.1) - materials; p50 = saleMedian - materials; p90 = at(0.9) - materials;
+      let wins = 0; for (let t = 0; t < SIM_TRIALS; t++) if (sales[t] > materials) wins++;
+      pProfit = wins / SIM_TRIALS;
+    } else {
+      const { mean, sd } = craftMoments(row, quantiles);
+      const mu = n * mean, sigma = Math.sqrt(n) * sd;
+      saleMedian = mu;
+      p10 = mu + normInv(0.1) * sigma - materials; p50 = mu - materials; p90 = mu + normInv(0.9) * sigma - materials;
+      pProfit = sigma > 0 ? 1 - normCdf((materials - mu) / sigma) : (mu > materials ? 1 : 0);
+    }
+    return { ...out, sale: saleMedian, p10, p50, p90, pProfit };
   }
 
   // ── view ──────────────────────────────────────────────────────────────────
@@ -237,7 +419,22 @@
       .wops-cc .pos{color:#46c98b;} .wops-cc .neg{color:#e5695f;}
       .wops-cc .cc-muted{color:#9aa0a6;}
       .wops-cc .cc-note{margin-top:10px;color:#6b6f7a;font-size:10.5px;line-height:1.5;}
-      .wops-cc .cc-error{color:#e5695f;font-size:12px;}`;
+      .wops-cc .cc-error{color:#e5695f;font-size:12px;}
+      .wops-cc .cc-plan{margin-top:16px;padding-top:12px;border-top:1px solid rgba(255,255,255,.1);}
+      .wops-cc .cc-plan-head{font-weight:600;font-size:14px;margin:0 0 2px;}
+      .wops-cc .cc-fields{display:grid;grid-template-columns:repeat(auto-fill,minmax(118px,1fr));gap:8px 10px;margin:8px 0 6px;}
+      .wops-cc .cc-fields label{display:flex;flex-direction:column;gap:3px;font-size:11px;color:#9aa0a6;}
+      .wops-cc .cc-fields input,.wops-cc .cc-fields select{width:100%;box-sizing:border-box;background:rgba(255,255,255,.06);color:#e7e7ea;border:1px solid rgba(255,255,255,.14);border-radius:7px;padding:6px 8px;font-size:13px;font-family:inherit;font-variant-numeric:tabular-nums;}
+      .wops-cc .cc-fields input.cc-auto{border-color:rgba(70,201,139,.35);}
+      .wops-cc .cc-fields small{font-size:10px;color:#6b6f7a;min-height:12px;}
+      .wops-cc .cc-fields small a{color:#8fb4ff;cursor:pointer;text-decoration:none;}
+      .wops-cc .cc-plan-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:10.5px;color:#6b6f7a;margin-bottom:8px;}
+      .wops-cc .cc-tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.08);border-radius:9px;padding:10px 12px;}
+      .wops-cc .cc-tile-k{font-size:10px;letter-spacing:.05em;text-transform:uppercase;color:#9aa0a6;}
+      .wops-cc .cc-tile-v{font-size:17px;font-weight:700;font-variant-numeric:tabular-nums;margin:2px 0 1px;}
+      .wops-cc .cc-tile-s{font-size:10.5px;color:#9aa0a6;font-variant-numeric:tabular-nums;}
+      .wops-cc .cc-plan-sum{font-size:11.5px;color:#c7c9cf;margin-top:8px;line-height:1.45;}
+      .wops-cc .cc-warn{color:#f0c968;}`;
     document.head.appendChild(st);
     stylesInjected = true;
   }
@@ -259,7 +456,23 @@
         <span class="cc-asof" data-asof></span>
         <button type="button" class="cc-btn" data-refresh>Refresh</button>
       </div>
-      <div class="cc-result" data-result></div>`;
+      <div class="cc-result" data-result></div>
+      <div class="cc-plan">
+        <div class="cc-plan-head">Plan a craft run</div>
+        <div class="cc-hint">Pick a rarity and how much gold you want to spend. Your scraps, steel, gold and market tax
+          are filled in from the game (green border) — change any of them to try other numbers.</div>
+        <div class="cc-fields">
+          <label>Rarity<select data-f="rarity">${RARITIES.map((r) => `<option value="${r.tier}">${esc(r.name)}</option>`).join("")}</select><small></small></label>
+          <label>Budget (gold)<input data-f="budget" inputmode="decimal" placeholder="0"><small data-gold></small></label>
+          <label>Scrap price<input data-f="scrapPrice" inputmode="decimal"><small>cheapest sell order</small></label>
+          <label>Steel price<input data-f="steelPrice" inputmode="decimal"><small>cheapest sell order</small></label>
+          <label>Scraps you have<input data-f="haveScraps" inputmode="numeric"><small></small></label>
+          <label>Steel you have<input data-f="haveSteel" inputmode="numeric"><small></small></label>
+          <label>Market tax %<input data-f="taxPct" inputmode="decimal"><small>you pay it when buying</small></label>
+        </div>
+        <div class="cc-plan-bar"><button type="button" class="cc-btn" data-plan-reset>Use game values</button><span data-plan-status></span></div>
+        <div data-plan-out></div>
+      </div>`;
     container.appendChild(root);
     const resultEl = root.querySelector("[data-result]");
     const metricEl = root.querySelector("#cc-metric");
@@ -267,6 +480,118 @@
     const asofEl = root.querySelector("[data-asof]");
 
     let lastData = null, busy = false, timer = null;
+
+    // ── planner state ──
+    const PLAN_KEY = "craftPlan"; // { budget, rarity }
+    const AUTO_FIELDS = ["scrapPrice", "steelPrice", "haveScraps", "haveSteel", "taxPct"];
+    const field = (k) => root.querySelector(`[data-f="${k}"]`);
+    const planOut = root.querySelector("[data-plan-out]");
+    const planStatus = root.querySelector("[data-plan-status]");
+    const goldHint = root.querySelector("[data-gold]");
+    const edited = new Set();      // auto-filled fields the user has typed over (kept across refreshes)
+    let game = { stock: null, tax: null, orders: { scraps: [], steel: [] }, loaded: false };
+    let planTimer = null;
+    const num = (k) => { const v = parseFloat(String(field(k).value).replace(",", ".")); return isFinite(v) && v >= 0 ? v : 0; };
+    const int = (n) => Math.round(n).toLocaleString();
+
+    function setAuto(k, v) {
+      if (edited.has(k) || v == null) return;
+      field(k).value = String(Math.round(v * 1000) / 1000);
+      field(k).classList.add("cc-auto");
+    }
+    function fillAuto() {
+      if (lastData) { setAuto("scrapPrice", lastData.res.scrap); setAuto("steelPrice", lastData.res.steel); }
+      if (game.stock) { setAuto("haveScraps", game.stock.scraps); setAuto("haveSteel", game.stock.steel); }
+      setAuto("taxPct", game.tax == null ? (game.loaded ? 0 : null) : game.tax);
+      goldHint.innerHTML = game.stock ? `you have ${money(game.stock.gold)} · <a data-max>use all</a>` : "";
+    }
+    async function loadGame() {
+      planStatus.textContent = "reading your inventory…";
+      const [stock, tax, scr, stl] = await Promise.all([myStock(), myMarketTax(), sellOrders("scraps"), sellOrders("steel")]);
+      game = { stock, tax, orders: { scraps: scr, steel: stl }, loaded: true };
+      planStatus.textContent = (stock ? "" : "Couldn't read your inventory (logged in to WarEra?) — fill in what you have. ") +
+        (tax == null ? "Market tax unknown — assumed 0%." : "");
+      fillAuto();
+      schedulePlan();
+    }
+    function schedulePlan() { clearTimeout(planTimer); planTimer = setTimeout(drawPlan, 120); }
+
+    function listedAtOrBelow(orders, price) {
+      return orders.filter((o) => o.price <= price + 1e-9).reduce((a, o) => a + o.quantity, 0);
+    }
+    function drawPlan() {
+      if (!lastData) { planOut.innerHTML = ""; return; }
+      const tier = Number(field("rarity").value);
+      const row = lastData.rows.find((r) => r.tier === tier);
+      if (!row) return;
+      const inp = {
+        row, budget: num("budget"), scrapPrice: num("scrapPrice"), steelPrice: num("steelPrice"),
+        haveScraps: num("haveScraps"), haveSteel: num("haveSteel"), taxPct: num("taxPct"),
+      };
+      const q = lastData.quantiles || {};
+      const plan = planRun(inp, q);
+      const rarityName = row.name.toLowerCase();
+      if (!plan.n) {
+        const need1 = Math.max(0, row.scraps - inp.haveScraps) * inp.scrapPrice * (1 + inp.taxPct / 100) +
+          Math.max(0, row.steel - inp.haveSteel) * inp.steelPrice * (1 + inp.taxPct / 100);
+        planOut.innerHTML = `<div class="cc-tiles"><div><div class="cc-tile-k">You can craft</div><div class="cc-tile-v">0</div>
+          <div class="cc-tile-s">one ${esc(rarityName)} needs ${row.scraps} scraps + ${row.steel} steel — ${money(need1)} gold with what you have</div></div></div>`;
+        return;
+      }
+      const rolls = Object.keys(q).length > 0;
+      const warn = [];
+      const scrapListed = listedAtOrBelow(game.orders.scraps, inp.scrapPrice);
+      const steelListed = listedAtOrBelow(game.orders.steel, inp.steelPrice);
+      if (plan.buyScraps > 0 && game.orders.scraps.length && plan.buyScraps > scrapListed)
+        warn.push(`Only ${int(scrapListed)} scraps are listed at ${money(inp.scrapPrice)} or less right now — the rest will cost more.`);
+      if (plan.buySteel > 0 && game.orders.steel.length && plan.buySteel > steelListed)
+        warn.push(`Only ${int(steelListed)} steel is listed at ${money(inp.steelPrice)} or less right now — the rest will cost more.`);
+      const buyTxt = plan.buyScraps || plan.buySteel
+        ? `${int(plan.buyScraps)} scraps · ${int(plan.buySteel)} steel` : "nothing";
+      planOut.innerHTML = `
+        <div class="cc-tiles">
+          <div><div class="cc-tile-k">You can craft</div><div class="cc-tile-v">${int(plan.n)}</div><div class="cc-tile-s">random ${esc(rarityName)}</div></div>
+          <div><div class="cc-tile-k">Buy</div><div class="cc-tile-v">${buyTxt}</div>
+            <div class="cc-tile-s">costs ${money(plan.cost)}${inp.taxPct ? ` (incl. ${inp.taxPct}% tax)` : ""}, ${money(plan.left)} gold left</div></div>
+          <div><div class="cc-tile-k">Likely profit</div><div class="cc-tile-v ${signCls(plan.p50)}">${plan.p50 > 0 ? "+" : ""}${money(plan.p50)}</div>
+            <div class="cc-tile-s">most likely between ${money(plan.p10)} and ${plan.p90 > 0 ? "+" : ""}${money(plan.p90)}</div></div>
+          <div><div class="cc-tile-k">Chance of profit</div><div class="cc-tile-v">${Math.round(plan.pProfit * 100)} %</div>
+            <div class="cc-tile-s">${plan.n <= SIM_MAX_CRAFTS ? `of ${SIM_TRIALS.toLocaleString()} simulated runs` : "normal approximation"}</div></div>
+        </div>
+        <div class="cc-plan-sum">Selling all ${int(plan.n)} brings in about ${money(plan.sale)} (buyers pay the market tax on top, you get the full price);
+          the materials are worth ${money(plan.materials)} (yours included, at market price).</div>
+        ${warn.length ? `<div class="cc-note cc-warn">${warn.map(esc).join("<br>")}</div>` : ""}
+        <div class="cc-note">Likely profit = the middle outcome; the range is the middle 80% of outcomes.
+          ${rolls ? "Both which item you get and its roll are simulated, with the same per-roll market prices as the table."
+                  : "Only which item you get is simulated (each at its average price), so real results spread wider."
+                    + (opsWindow.isLoggedIn() ? "" : " Log in with Discord in the Settings tab to include the rolls.")}
+          Market price changes from selling this many items aren't included.</div>`;
+    }
+
+    // inputs
+    root.querySelector(".cc-fields").addEventListener("input", (e) => {
+      const k = e.target.getAttribute("data-f");
+      if (!k) return;
+      if (AUTO_FIELDS.includes(k)) { edited.add(k); e.target.classList.remove("cc-auto"); }
+      if (k === "budget" || k === "rarity") {
+        browser.storage.local.set({ [PLAN_KEY]: { budget: field("budget").value, rarity: field("rarity").value } });
+      }
+      schedulePlan();
+    });
+    goldHint.addEventListener("click", (e) => {
+      if (!e.target.closest("[data-max]") || !game.stock) return;
+      field("budget").value = String(Math.floor(game.stock.gold * 100) / 100);
+      browser.storage.local.set({ [PLAN_KEY]: { budget: field("budget").value, rarity: field("rarity").value } });
+      schedulePlan();
+    });
+    root.querySelector("[data-plan-reset]").addEventListener("click", () => { edited.clear(); loadGame(); });
+    browser.storage.local.get(PLAN_KEY).then((v) => {
+      const st = v[PLAN_KEY] || {};
+      if (st.budget != null) field("budget").value = st.budget;
+      if (st.rarity && RARITIES.some((r) => String(r.tier) === String(st.rarity))) field("rarity").value = String(st.rarity);
+      else field("rarity").value = "4"; // Epic
+      schedulePlan();
+    });
 
     function draw() {
       if (lastData) resultEl.innerHTML = resultHTML(lastData, metricEl.value);
@@ -276,8 +601,11 @@
       busy = true; btn.disabled = true;
       if (!lastData) resultEl.innerHTML = `<span class="cc-muted">Loading market…</span>`;
       try {
-        lastData = await compute();
+        const [data] = await Promise.all([compute(), loadGame().catch(() => {})]);
+        lastData = data;
         draw();
+        fillAuto();
+        schedulePlan();
         asofEl.textContent = "updated " + new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
       } catch (e) {
         console.warn("[WarEra Ops] craft-calc failed", e);
