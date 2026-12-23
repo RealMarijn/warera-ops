@@ -1,5 +1,9 @@
-// Feature: in WarEra's "Expected loot" modal (opened from the Ongoing-battles alert's loot "+N"
-// badge), sum every item's market value and show the total right next to the "Expected loot" title.
+// Feature: sum the market value of every item in your expected battle loot and show the total in two
+// places:
+//   • at the end of the equipment-loot row of the Ongoing-battles alert (always there, also when the
+//     row is short and the game shows no "+N" badge to open the modal), and
+//   • in WarEra's "Expected loot" modal (opened from that "+N" badge), right next to its title.
+// Both read the same cached total, so they always agree.
 //
 // Where the numbers come from:
 //   • The list of expected-loot items (and their equipment codes) is the same data that builds the
@@ -22,6 +26,7 @@
   const FEATURE_KEY = "expectedLootValueEnabled";
   const MARKER = "data-warera-ops-loot-value"; // on the title, marks a modal instance as handled
   const BADGE_ID = "warera-ops-loot-value-badge";
+  const INLINE_ID = "warera-ops-loot-value-inline"; // the total at the end of the alert's loot row
   const VALUE_PROC = "gameStat.getEquipmentAvgByCode";
   const API_HOSTS = ["api2", "api3", "api4", "api5", "api6"];
 
@@ -117,7 +122,147 @@
     }
   }
 
-  // ── DOM ───────────────────────────────────────────────────────────────────
+  // ── total (shared by the alert row and the modal) ───────────────────────────
+  // → { total, count, byRoll, notLoggedIn } or null when there's no expected loot.
+  async function computeTotal() {
+    const recap = await wareraFetch("battleLootSummary.getMyActiveRecap", {}, true);
+    const items = ((recap && recap.expectedItems) || []).map((it) => it && it.item).filter((it) => it && it.code);
+    if (!items.length) return null;
+    const [valByCode, rollPrices] = await Promise.all([
+      fetchValueMap(Array.from(new Set(items.map((it) => it.code)))),
+      fetchRollPrices(items),
+    ]);
+    let total = 0, byRoll = 0;
+    items.forEach((it, i) => {
+      const p = rollPrices && rollPrices[i];
+      if (p && p.source === "roll" && typeof p.value === "number") { total += p.value; byRoll += 1; }
+      else total += valByCode[it.code] || 0;
+    });
+    return { total, count: items.length, byRoll, notLoggedIn: rollPrices === NOT_LOGGED_IN };
+  }
+
+  function describe(r) {
+    const n = r.count;
+    return r.byRoll === n
+      ? `Total value of all ${n} expected loot items, each priced at its exact rolled stats (WarEra Ops market prices)`
+      : r.byRoll > 0
+        ? `Total value of all ${n} expected loot items: ${r.byRoll} priced at their exact rolled stats, the rest at WarEra's average value`
+        : `Total current value of all ${n} expected loot items (WarEra's average value per item type)` +
+          (r.notLoggedIn ? " — log in with Discord in the WarEra Ops settings for prices per exact roll" : "");
+  }
+
+  // One in-flight/cached computation per loot-row signature: a new drop changes the row, which changes
+  // the key and triggers a fresh sum; an unchanged row is re-summed at most once per CACHE_MS.
+  const CACHE_MS = 60 * 1000;
+  const RETRY_MS = 30 * 1000;
+  let totalCache = null; // { key, at, promise }
+  function getTotal(key) {
+    if (totalCache && totalCache.key === key && Date.now() - totalCache.at < CACHE_MS) return totalCache.promise;
+    const promise = computeTotal();
+    const entry = { key, at: Date.now(), promise };
+    totalCache = entry;
+    promise.catch(() => { if (totalCache === entry) totalCache = null; });
+    return promise;
+  }
+
+  // ── DOM: Ongoing-battles alert row ────────────────────────────────────────
+  // The alert is a card: a header ("Ongoing battles" + ⓘ), the stats (clicks, damage, cases, money)
+  // and the equipment-loot row (one icon per item, plus a "+N" pill when there are more). Depending
+  // on the window width the stats and loot sit on separate lines or share one wrapper, and class names
+  // are hashed — so find the header by its own text, then look around it for the element whose
+  // children are ONLY item icons (an icon button with no text) and optionally a "+N" pill.
+  let rowCache = null;
+  const isPlusPill = (c) => /^\+\s*\d+$/.test(c.textContent.trim());
+  const isItemIcon = (c) =>
+    c.getAttribute("aria-haspopup") === "dialog" && !!c.querySelector("img") && !c.textContent.trim();
+  function isLootRow(el) {
+    let items = 0;
+    for (const c of el.children) {
+      if (c.id === INLINE_ID) continue;
+      if (isItemIcon(c)) items++;
+      else if (!isPlusPill(c)) return false;
+    }
+    return items > 0;
+  }
+  function ownText(el) {
+    let t = "";
+    el.childNodes.forEach((n) => { if (n.id !== INLINE_ID) t += n.textContent; });
+    return t.trim();
+  }
+  // The header's own text (its first non-blank direct text node), so the ⓘ icon inside it doesn't matter.
+  function isAlertHeading(el) {
+    for (const n of el.childNodes) {
+      if (n.nodeType === 3 && /\S/.test(n.nodeValue)) return /^\s*ongoing battles\s*$/i.test(n.nodeValue);
+    }
+    return false;
+  }
+  const isVisible = (el) => el.getClientRects().length > 0;
+  // Every "Ongoing battles" header on the page (there can be more than one, e.g. a hidden copy for
+  // another screen size): widen the search one ancestor at a time (at most 4) until a loot row turns
+  // up. Prefer a row that's actually on screen.
+  let missLogged = false;
+  function findLootRow() {
+    if (rowCache && rowCache.isConnected && isLootRow(rowCache) && isVisible(rowCache)) return rowCache;
+    rowCache = null;
+    const found = [];
+    let headings = 0;
+    for (const el of document.querySelectorAll("div, span, h1, h2, h3, h4, p")) {
+      if (!isAlertHeading(el)) continue;
+      headings++;
+      let node = el;
+      for (let i = 0; i < 4 && node.parentElement; i++) {
+        const scope = node.parentElement;
+        const rows = Array.from(scope.querySelectorAll("div")).filter((d) => !node.contains(d) && isLootRow(d));
+        if (rows.length) { found.push(rows[rows.length - 1]); break; }
+        node = scope;
+      }
+    }
+    rowCache = found.find(isVisible) || found[0] || null;
+    if (!rowCache && headings && !missLogged) {
+      missLogged = true; // once per page load — a hint for debugging layout changes, not an error
+      console.info(`[WarEra Ops] expected-loot-value: found ${headings} "Ongoing battles" header(s) but no loot row next to it`);
+    }
+    return rowCache;
+  }
+  function rowSignature(row) {
+    const alts = Array.from(row.querySelectorAll("img")).map((i) => i.alt).join(",");
+    return alts + "|" + ownText(row);
+  }
+
+  function makeInlineBadge() {
+    const b = document.createElement("span");
+    b.id = INLINE_ID;
+    b.style.cssText = "display:inline-flex;align-items:center;gap:4px;margin-left:6px;font-weight:700;" +
+      "color:#c1c397;font-variant-numeric:tabular-nums;white-space:nowrap;align-self:center;cursor:default;";
+    return b;
+  }
+  function renderInline(row, r) {
+    let b = document.getElementById(INLINE_ID);
+    if (!r) { b?.remove(); return; }
+    if (!b || b.parentElement !== row) { b?.remove(); b = makeInlineBadge(); row.appendChild(b); }
+    else if (b !== row.lastElementChild) row.appendChild(b); // keep it after the items / "+N"
+    const text = fmtValue(r.total);
+    if (b.dataset.v !== text) { setBadge(b, text); b.dataset.v = text; }
+    b.title = describe(r);
+  }
+
+  let lastInline = null, inlinePending = false, inlineFailAt = 0;
+  function updateInline(row) {
+    const key = rowSignature(row);
+    if (lastInline && lastInline.key === key && Date.now() - lastInline.at < CACHE_MS) {
+      renderInline(row, lastInline.result);
+      return;
+    }
+    if (lastInline) renderInline(row, lastInline.result); // keep the old total up while re-summing
+    if (inlinePending || Date.now() - inlineFailAt < RETRY_MS) return;
+    inlinePending = true;
+    getTotal(key)
+      .then((r) => { lastInline = { key, result: r, at: Date.now() }; })
+      .catch((e) => { inlineFailAt = Date.now(); console.warn("[WarEra Ops] expected-loot-value (row) failed", e); })
+      .finally(() => { inlinePending = false; schedule(); });
+  }
+
+  // ── DOM: "Expected loot" modal ────────────────────────────────────────────
   // The modal is a body-level portal; its title is a leaf element reading exactly "Expected loot".
   function findTitle() {
     return Array.from(document.querySelectorAll("span, div")).find(
@@ -164,30 +309,13 @@
     setBadge(badge, "…");
     badge.title = "Summing each item's current value…";
     try {
-      const recap = await wareraFetch("battleLootSummary.getMyActiveRecap", {}, true);
-      const items = ((recap && recap.expectedItems) || []).map((it) => it && it.item).filter((it) => it && it.code);
-      const codes = items.map((it) => it.code);
+      const row = findLootRow();
+      const r = await getTotal(row ? rowSignature(row) : "modal");
       if (!title.isConnected) return; // modal closed mid-request
-      if (!codes.length) { title.removeAttribute(MARKER); document.getElementById(BADGE_ID)?.remove(); return; }
-      const [valByCode, rollPrices] = await Promise.all([
-        fetchValueMap(Array.from(new Set(codes))),
-        fetchRollPrices(items),
-      ]);
-      if (!title.isConnected) return;
-      let total = 0, byRoll = 0;
-      items.forEach((it, i) => {
-        const p = rollPrices && rollPrices[i];
-        if (p && p.source === "roll" && typeof p.value === "number") { total += p.value; byRoll += 1; }
-        else total += valByCode[it.code] || 0;
-      });
+      if (!r) { title.removeAttribute(MARKER); document.getElementById(BADGE_ID)?.remove(); return; }
       title.setAttribute(MARKER, "done");
-      setBadge(badge, fmtValue(total));
-      badge.title = byRoll === codes.length
-        ? `Total value of all ${codes.length} expected loot items, each priced at its exact rolled stats (WarEra Ops market prices)`
-        : byRoll > 0
-          ? `Total value of all ${codes.length} expected loot items: ${byRoll} priced at their exact rolled stats, the rest at WarEra's average value`
-          : `Total current value of all ${codes.length} expected loot items (WarEra's average value per item type)` +
-            (rollPrices === NOT_LOGGED_IN ? " — log in with Discord in the WarEra Ops settings for prices per exact roll" : "");
+      setBadge(badge, fmtValue(r.total));
+      badge.title = describe(r);
     } catch (e) {
       console.warn("[WarEra Ops] expected-loot-value failed", e);
       title.removeAttribute(MARKER); // let a later mutation retry
@@ -203,8 +331,11 @@
   function tryRun() {
     if (!active || !window.WarEraOps.isEnabled() || !featureEnabled) {
       document.getElementById(BADGE_ID)?.remove();
+      document.getElementById(INLINE_ID)?.remove();
       return;
     }
+    const row = findLootRow();
+    if (row) updateInline(row);
     const title = findTitle();
     if (!title) return;
     if (title.getAttribute(MARKER)) {                 // already handled this modal instance…
@@ -241,6 +372,7 @@
     if (storageListener) { browser.storage.onChanged.removeListener(storageListener); storageListener = null; }
     if (observer) { observer.disconnect(); observer = null; }
     document.getElementById(BADGE_ID)?.remove();
+    document.getElementById(INLINE_ID)?.remove();
   }
 
   window.WarEraOps.registerFeature({ name: "expectedLootValue", activate, deactivate });

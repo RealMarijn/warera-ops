@@ -23,8 +23,8 @@
 function initSettings(root) {
   const toggles = [
     { el: root.getElementById("toggle-stats"), key: "warera-ops-enabled", defaultOn: true },
-    { el: root.getElementById("toggle-dmg"), key: "wdlEnabled", defaultOn: true },
-    { el: root.getElementById("toggle-country-dmg"), key: "wdlCountryEnabled", defaultOn: true },
+    { el: root.getElementById("toggle-dmg"), key: "wdlEnabled", defaultOn: false },
+    { el: root.getElementById("toggle-country-dmg"), key: "wdlCountryEnabled", defaultOn: false },
     { el: root.getElementById("toggle-spendable-regen"), key: "spendableRegenEnabled", defaultOn: true },
     { el: root.getElementById("toggle-launcher"), key: "opsLauncherEnabled", defaultOn: true },
     // Off by default — a bigger visual change to the map than the others, opt-in.

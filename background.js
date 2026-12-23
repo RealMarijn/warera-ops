@@ -54,7 +54,7 @@ async function callApiBatch(calls) {
 
 // Generic passthrough so any feature can call any tRPC endpoint without background.js
 // needing a dedicated function per endpoint.
-browser.runtime.onMessage.addListener((message) => {
+browser.runtime.onMessage.addListener((message, sender) => {
   if (message?.type === "WARERA_OPS_FETCH") {
     return callApi(message.endpoint, message.params);
   }
@@ -68,7 +68,7 @@ browser.runtime.onMessage.addListener((message) => {
     return getAuthStatus();
   }
   if (message?.type === "WARERA_OPS_AUTH_LOGIN") {
-    return startLogin();
+    return startLogin(sender && sender.tab);
   }
   if (message?.type === "WARERA_OPS_AUTH_LOGOUT") {
     return logout().then(() => ({ ok: true }));
@@ -161,8 +161,38 @@ async function storeAuth({ access_token, access_expires_in, refresh_token, user 
 
 async function clearStoredAuth() {
   await browser.storage.local.remove([
-    "wopsAccessToken", "wopsAccessExp", "wopsRefreshToken", "wopsUser",
+    "wopsAccessToken", "wopsAccessExp", "wopsRefreshToken", "wopsUser", FEATURES_KEY,
   ]);
+}
+
+// ── per-user feature flags ──
+// Some tabs are only for members of a specific Discord server (e.g. the loot sniper). The backend
+// checks that membership with a bot and answers GET /api/ext/features → { features: ["loot-sniper", …] }.
+// Cached in storage for FEATURES_TTL_MS (and re-read whenever the access token changes, via the
+// content scripts' auth check), so leaving the server takes effect within minutes. On a network
+// error the last known list is kept, so tabs don't flicker away on a hiccup.
+const FEATURES_KEY = "wopsFeatures"; // { list: string[], at: ms }
+const FEATURES_TTL_MS = 10 * 60 * 1000;
+let featuresInFlight = null;
+async function getFeatures(token) {
+  const cached = (await browser.storage.local.get(FEATURES_KEY))[FEATURES_KEY];
+  if (cached && Array.isArray(cached.list) && Date.now() - cached.at < FEATURES_TTL_MS) return cached.list;
+  if (featuresInFlight) return featuresInFlight;
+  featuresInFlight = (async () => {
+    try {
+      const res = await fetch(`${BACKEND}/api/ext/features`, { headers: { Authorization: `Bearer ${token}` } });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const j = await res.json();
+      const list = Array.isArray(j && j.features) ? j.features.filter((f) => typeof f === "string") : [];
+      await browser.storage.local.set({ [FEATURES_KEY]: { list, at: Date.now() } });
+      return list;
+    } catch (_) {
+      return cached && Array.isArray(cached.list) ? cached.list : [];
+    } finally {
+      featuresInFlight = null;
+    }
+  })();
+  return featuresInFlight;
 }
 
 // Best-effort broadcast so an open popup can update live during/after login.
@@ -300,7 +330,7 @@ async function getAuthStatus() {
   // enableDefaultsOnFirstLogin() only ever writes a key that's still genuinely untouched, so this
   // being called often (every poller's auth check) is harmless — it's a no-op once applied.
   await enableDefaultsOnFirstLogin();
-  return { loggedIn: true, username: auth.user?.username || null };
+  return { loggedIn: true, username: auth.user?.username || null, features: await getFeatures(token) };
 }
 
 // Protected-backend passthrough for content scripts/popup, mirroring callApi()'s
@@ -329,7 +359,7 @@ async function authedFetch(path, { method = "GET", body } = {}) {
 // See extension_pairing.py for why this is poll-based rather than push-based —
 // it's the one approach that needs no browser-specific identity API and no
 // extension-ID coupling, so it behaves identically on Chrome and Firefox.
-async function startLogin() {
+async function startLogin(senderTab) {
   // Everything in here used to be able to throw (a bad tabs.create call, a
   // network error on the initial fetch, ...) with nothing catching it — that
   // rejects the message-response promise, which the popup's `await
@@ -341,17 +371,58 @@ async function startLogin() {
     if (!startRes.ok) return { ok: false, reason: "start_failed" };
     const { pairing_code: code, login_url } = await startRes.json();
 
+    // Remember where the user came from (the WarEra tab whose Settings tab started the login, or
+    // the active tab when it came from the toolbar popup) so we can return there afterwards.
+    const originTab = senderTab || (await activeTab());
+    let loginTab;
     try {
-      await browser.tabs.create({ url: login_url });
+      loginTab = await browser.tabs.create({ url: login_url });
     } catch (err) {
       console.error("[WarEra Ops] tabs.create failed:", err);
       return { ok: false, reason: "tab_open_failed" };
     }
 
-    return await pollAfterTabOpen(code);
+    const result = await pollAfterTabOpen(code);
+    if (result.ok) await returnFromLoginTab(loginTab, originTab);
+    return result;
   } catch (err) {
     console.error("[WarEra Ops] startLogin failed:", err);
     return { ok: false, reason: "error" };
+  }
+}
+
+async function activeTab() {
+  try {
+    const [t] = await browser.tabs.query({ active: true, currentWindow: true });
+    return t || null;
+  } catch (_) {
+    return null;
+  }
+}
+
+// After a successful login: close the "you're linked" tab (only if it's still on our backend, so a
+// tab the user has since navigated elsewhere is left alone) and switch back to the tab the login
+// started from — or to any open WarEra tab if that one is gone. A denied/failed login keeps its tab
+// open so the reason stays readable.
+async function returnFromLoginTab(loginTab, originTab) {
+  let back = null;
+  if (originTab && originTab.id != null) {
+    try { back = await browser.tabs.get(originTab.id); } catch (_) { back = null; }
+  }
+  if (!back) {
+    try { [back] = await browser.tabs.query({ url: WARERA_APP + "*" }); } catch (_) { back = null; }
+  }
+  try {
+    if (back) {
+      await browser.tabs.update(back.id, { active: true });
+      if (browser.windows) await browser.windows.update(back.windowId, { focused: true });
+    }
+  } catch (_) { /* best-effort */ }
+  if (loginTab && loginTab.id != null && (!back || back.id !== loginTab.id)) {
+    try {
+      const t = await browser.tabs.get(loginTab.id);
+      if (t && typeof t.url === "string" && t.url.startsWith(BACKEND)) await browser.tabs.remove(t.id);
+    } catch (_) { /* already closed by the user */ }
   }
 }
 
@@ -367,6 +438,7 @@ async function pollAfterTabOpen(code) {
       continue; // transient network hiccup — keep polling until the deadline
     }
     if (data.status === "approved") {
+      await browser.storage.local.remove(FEATURES_KEY); // possibly a different Discord account now
       await storeAuth({
         access_token: data.access_token,
         access_expires_in: data.access_expires_in,

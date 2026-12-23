@@ -131,8 +131,8 @@
   };
 
   // ---- shared (cross-panel) state ----------------------------------------
-  let enabled = true;
-  let countryFeatureEnabled = true; // wdlCountryEnabled — the "Country damage" card's own on/off,
+  let enabled = false; // wdlEnabled — default OFF (opt-in), set from storage below
+  let countryFeatureEnabled = false; // wdlCountryEnabled — the "Country damage" card's own on/off,
                                      // independent of the tracker windows' wdlEnabled toggle above
   let battleItems = [];   // last battleList payload — shared, one fetch serves every panel's picker
   let listRequested = false;
@@ -1123,11 +1123,11 @@
 
   try {
     chrome.storage?.onChanged.addListener((ch) => {
-      if (ch.wdlEnabled) setEnabled(ch.wdlEnabled.newValue !== false);
+      if (ch.wdlEnabled) setEnabled(ch.wdlEnabled.newValue === true);
       if (ch.coreColorsEnabled) relayCoreColors(ch.coreColorsEnabled.newValue === true);
       if (ch.regionStatusEnabled) relayRegionStatus(ch.regionStatusEnabled.newValue === true);
       if (ch.warPriorityEnabled) relayWarPriority(ch.warPriorityEnabled.newValue === true);
-      if (ch.wdlCountryEnabled) setCountryFeatureEnabled(ch.wdlCountryEnabled.newValue !== false);
+      if (ch.wdlCountryEnabled) setCountryFeatureEnabled(ch.wdlCountryEnabled.newValue === true);
       if (ch[PROXY_STORAGE_KEY]) setProxyFeatureEnabled(ch[PROXY_STORAGE_KEY].newValue !== false);
       // Login/logout lands as token changes in storage (background.js owns these); runtime
       // broadcasts don't reach content scripts, so this is how the proxy feature notices too.
@@ -1749,15 +1749,15 @@
           // itself the first time the user drags something.
           layoutSideBySide();
           // Independent toggles — order between them doesn't matter (see setCountryFeatureEnabled).
-          setEnabled(v.wdlEnabled !== false);
-          setCountryFeatureEnabled(v.wdlCountryEnabled !== false);
+          setEnabled(v.wdlEnabled === true); // both default OFF (opt-in)
+          setCountryFeatureEnabled(v.wdlCountryEnabled === true);
           relayCoreColors(v.coreColorsEnabled === true);
           relayRegionStatus(v.regionStatusEnabled === true);
           relayWarPriority(v.warPriorityEnabled === true);
           // Whitelist-gated — actual on/off also depends on refreshProxyAuth's login check
           // (see proxyEff), which relays config + starts polling once that resolves. !== false
-          // (not === true) so a never-yet-written storage key still defaults to on, matching
-          // wdlEnabled/wdlCountryEnabled above — this used to default off (=== true was correct
+          // (not === true) so a never-yet-written storage key still defaults to on. (The tracker
+          // toggles above default OFF instead.) This used to default off (=== true was correct
           // then), and was missed when the default flipped to on.
           proxyFeatureEnabled = v[PROXY_STORAGE_KEY] !== false;
           refreshProxyAuth();

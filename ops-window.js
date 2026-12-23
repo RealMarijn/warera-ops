@@ -37,13 +37,14 @@
   const COMPACT_MQ = window.matchMedia("(max-width: 760px)");
   const K_SHEET = "opsWindowSheetHeight";   // sheet height as a fraction of the viewport height
   const K_LAUNCHER = "opsLauncherEnabled";  // Settings toggle, default on
-  const K_LAUNCHER_POS = "opsLauncherBottom"; // launcher distance from the bottom edge, px
+  const K_LAUNCHER_POS = "opsLauncherPos";   // launcher position { right, bottom } in px from the bottom-right corner
   const LAUNCHER_ID = "warera-ops-launcher";
   const SHEET_MIN = 0.3, SHEET_MAX = 0.95, SHEET_DISMISS = 0.22;
   let compact = COMPACT_MQ.matches;
   let sheetFrac = 0.72;
   let launcherEnabled = true;
-  let launcherBottom = 96;
+  let launcherPos = null; // null = default spot (see defaultLauncherPos)
+  const LAUNCHER_SIZE = 48, LAUNCHER_MARGIN = 4;
   let launcher = null;
 
   const PS = (window.WarEraOps && window.WarEraOps.PANEL_STYLE) || {
@@ -76,7 +77,16 @@
     ));
   }
 
-  const isAvailable = (id) => registry.has(id) && (!registry.get(id).gated || loggedIn);
+  let features = []; // per-user feature flags from the backend (see background.js getFeatures)
+  // A tab with `feature` is only for users the backend grants that flag (e.g. members of one Discord
+  // server); for everyone else it's not just locked but hidden, even from the "+" menu.
+  const isAvailable = (id) => {
+    const def = registry.get(id);
+    if (!def) return false;
+    if (def.feature) return loggedIn && features.includes(def.feature);
+    return !def.gated || loggedIn;
+  };
+  const isHidden = (id) => !!registry.get(id)?.feature && !isAvailable(id);
   const shownTabIds = () => openTabs.filter(isAvailable);
 
   // ── DOM ─────────────────────────────────────────────────────────────────────────────────────────
@@ -141,7 +151,7 @@
       overscroll-behavior: contain; -webkit-overflow-scrolling: touch; }
     #${ROOT_ID}.ow-compact .ow-menu-item { padding: 11px 12px; }
 
-    #${LAUNCHER_ID} { position: fixed; right: 12px; width: 48px; height: 48px; border-radius: 50%;
+    #${LAUNCHER_ID} { position: fixed; width: 48px; height: 48px; border-radius: 50%;
       display: none; align-items: center; justify-content: center; background: ${WIN_HEADER_BG};
       border: 1px solid rgba(214,140,80,0.55); box-shadow: ${PS.shadow}; touch-action: none;
       user-select: none; -webkit-user-select: none; cursor: pointer; -webkit-tap-highlight-color: transparent; }
@@ -193,7 +203,7 @@
     makeDraggable();
     makeResizable();
     makeSheetResizable();
-    window.addEventListener("resize", () => { if (visible) applyRect(); });
+    window.addEventListener("resize", () => { if (visible) applyRect(); updateLauncher(); });
     COMPACT_MQ.addEventListener("change", (e) => {
       compact = e.matches;
       applyLayoutMode();
@@ -224,38 +234,56 @@
     try { launcher.innerHTML = `<img src="${esc(browser.runtime.getURL("icons/icon48.png"))}" alt="">`; } catch (_) {}
     document.body.appendChild(launcher);
     launcher.style.zIndex = root.style.zIndex || "2147483000";
-    // A tap opens the window; a vertical drag moves the button (so it never sits on top of game UI).
-    let press = null; // { y, bottom, moved }
+    // A tap opens the window; dragging moves the button anywhere on the screen (so it never has to
+    // sit on top of game UI).
+    let press = null; // { x, y, pos, moved }
     launcher.addEventListener("pointerdown", (e) => {
-      press = { y: e.clientY, bottom: launcherBottom, moved: false };
+      press = { x: e.clientX, y: e.clientY, pos: clampLauncherPos(launcherPos || defaultLauncherPos()), moved: false };
       launcher.setPointerCapture(e.pointerId);
       e.preventDefault();
     });
     launcher.addEventListener("pointermove", (e) => {
       if (!press) return;
-      const dy = e.clientY - press.y;
-      if (!press.moved && Math.abs(dy) < 6) return;
+      const dx = e.clientX - press.x, dy = e.clientY - press.y;
+      if (!press.moved && Math.hypot(dx, dy) < 6) return;
       press.moved = true;
-      launcherBottom = Math.max(8, Math.min(window.innerHeight - 60, press.bottom - dy));
-      launcher.style.bottom = launcherBottom + "px";
+      launcherPos = clampLauncherPos({ right: press.pos.right - dx, bottom: press.pos.bottom - dy });
+      placeLauncher();
     });
     const end = () => {
       if (!press) return;
       const { moved } = press;
       press = null;
-      if (moved) browser.storage.local.set({ [K_LAUNCHER_POS]: launcherBottom });
+      if (moved) browser.storage.local.set({ [K_LAUNCHER_POS]: launcherPos });
       else browser.storage.local.set({ [K_VISIBLE]: true });
     };
     launcher.addEventListener("pointerup", end);
     launcher.addEventListener("pointercancel", () => { press = null; });
     return launcher;
   }
+  // Default spot: the left edge, a bit below the middle — clear of WarEra's own round icon column
+  // (bottom-right, above its menu bar) so the two aren't mistaken for one menu.
+  function defaultLauncherPos() {
+    return { right: window.innerWidth - LAUNCHER_SIZE - 12, bottom: Math.round(window.innerHeight * 0.4) };
+  }
+  function clampLauncherPos(p) {
+    const maxR = Math.max(LAUNCHER_MARGIN, window.innerWidth - LAUNCHER_SIZE - LAUNCHER_MARGIN);
+    const maxB = Math.max(LAUNCHER_MARGIN, window.innerHeight - LAUNCHER_SIZE - LAUNCHER_MARGIN);
+    return {
+      right: Math.max(LAUNCHER_MARGIN, Math.min(maxR, Number(p.right) || 0)),
+      bottom: Math.max(LAUNCHER_MARGIN, Math.min(maxB, Number(p.bottom) || 0)),
+    };
+  }
+  function placeLauncher() {
+    const p = clampLauncherPos(launcherPos || defaultLauncherPos());
+    launcher.style.right = p.right + "px";
+    launcher.style.bottom = p.bottom + "px";
+  }
   function updateLauncher() {
     const show = stateLoaded && compact && launcherEnabled && !visible;
     if (!show && !launcher) return;
     ensureLauncher();
-    launcherBottom = Math.max(8, Math.min(window.innerHeight - 60, launcherBottom));
-    launcher.style.bottom = launcherBottom + "px";
+    placeLauncher();
     launcher.style.display = show ? "flex" : "none";
   }
 
@@ -426,7 +454,7 @@
   function togglePlusMenu() {
     const existing = root.querySelector(".ow-menu");
     if (existing) { existing.remove(); return; }
-    const closed = [...registry.keys()].filter((id) => !openTabs.includes(id) || !isAvailable(id));
+    const closed = [...registry.keys()].filter((id) => !isHidden(id) && (!openTabs.includes(id) || !isAvailable(id)));
     const items = closed.map((id) => {
       const def = registry.get(id);
       const locked = !isAvailable(id);
@@ -522,15 +550,20 @@
 
   // ── auth (gated tabs) ───────────────────────────────────────────────────────────────────────────
   async function refreshAuth() {
-    let next = false;
+    let next = false, nextFeatures = [];
     try {
       const status = await browser.runtime.sendMessage({ type: "WARERA_OPS_AUTH_STATUS" });
       next = !!status?.loggedIn;
+      if (next && Array.isArray(status.features)) nextFeatures = status.features;
     } catch (_) {}
+    const featuresChanged = nextFeatures.join(",") !== features.join(",");
+    features = nextFeatures;
     if (next !== loggedIn) {
       loggedIn = next;
       reconcile();
       for (const cb of authListeners) safeCall("auth", cb, loggedIn);
+    } else if (featuresChanged) {
+      reconcile();
     }
   }
   const authListeners = [];
@@ -550,7 +583,7 @@
       const next = migrateTabs(changes[K_TABS].newValue);
       if (next.join() !== openTabs.join()) { openTabs = next.slice(); reconcile(); }
     }
-    if ("wopsRefreshToken" in changes || "wopsAccessToken" in changes) refreshAuth();
+    if ("wopsRefreshToken" in changes || "wopsAccessToken" in changes || "wopsFeatures" in changes) refreshAuth();
     if (K_LAUNCHER in changes) { launcherEnabled = changes[K_LAUNCHER].newValue !== false; updateLauncher(); }
   });
 
@@ -560,7 +593,8 @@
     rect = v[K_RECT] || null;
     if (typeof v[K_SHEET] === "number") sheetFrac = Math.max(SHEET_MIN, Math.min(SHEET_MAX, v[K_SHEET]));
     launcherEnabled = v[K_LAUNCHER] !== false;
-    if (typeof v[K_LAUNCHER_POS] === "number") launcherBottom = v[K_LAUNCHER_POS];
+    const lp = v[K_LAUNCHER_POS];
+    if (lp && typeof lp === "object" && Number.isFinite(lp.right) && Number.isFinite(lp.bottom)) launcherPos = lp;
     await refreshAuth();
     stateLoaded = true;
     reconcile();
@@ -599,6 +633,12 @@
   });
 
   window.WarEraOps = Object.assign(window.WarEraOps || {}, {
-    opsWindow: { registerTab, isTabShown, isTabMounted, showTab, onAuthChange, isLoggedIn: () => loggedIn },
+    opsWindow: {
+      registerTab, isTabShown, isTabMounted, showTab, onAuthChange, isLoggedIn: () => loggedIn,
+      // Phone layout (bottom sheet) active? Tabs use this to get out of the way, e.g. after jumping to
+      // a battle from the loot sniper.
+      isCompact: () => compact,
+      minimize: () => browser.storage.local.set({ [K_VISIBLE]: false }),
+    },
   });
 })();

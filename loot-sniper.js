@@ -14,8 +14,10 @@
 // per-rarity loot data (which battle isn't available from a game-wide backend scan) in exchange for
 // viewer-scoped coverage and more API calls.
 //
-// Whitelist-gated (a "gated" window tab, only available after Discord login) — not because the scan
-// itself needs a WarEra login (it doesn't), but as a matter of access-control policy.
+// Whitelist-gated (a "gated" window tab, only available after Discord login) AND feature-gated: the
+// backend only grants "loot-sniper" to members of one specific Discord server (GET /api/ext/features);
+// for everyone else the tab is hidden entirely. Not because the scan itself needs a WarEra login (it
+// doesn't), but as a matter of access-control policy.
 //
 // Deliberately NOT wired through window.WarEraOps.registerFeature — that would tie it to the "Extra
 // stats" master switch every other feature cascades from. It's driven purely by its window tab.
@@ -71,6 +73,7 @@
   //    weapons/vehicles encode the same 1-6 tier through their own distinct code) ──────────────────
   const WEAPON_RARITY = { knife: 1, gun: 2, rifle: 3, sniper: 4, tank: 5, jet: 6 };
   const RARITY_NAMES = ["Common", "Uncommon", "Rare", "Epic", "Legendary", "Mythic"];
+  const RARITY_SHORT = ["Com", "Unc", "Rare", "Epic", "Leg", "Myth"]; // narrow (phone) layout
   const RARITY_COLORS = ["#9aa0a6", "#3bb273", "#3f8fe0", "#a855f7", "#d4a92a", "#d3453b"];
   function itemRarity(code) {
     if (!code) return null;
@@ -89,6 +92,12 @@
     if (n >= 1e6) return (n / 1e6).toFixed(1) + "M";
     if (n >= 1e3) return (n / 1e3).toFixed(1) + "k";
     return String(Math.round(n));
+  }
+  // Country name, plus its short code for the narrow layout (shown instead of the name there).
+  function sideName(side) {
+    const code = side && side.flag ? String(side.flag).toUpperCase() : "";
+    const name = esc((side && side.name) || code || "?");
+    return code ? `<span class="ls-long">${name}</span><span class="ls-short">${esc(code)}</span>` : name;
   }
   function flagImg(code) {
     if (!code) return "";
@@ -325,6 +334,29 @@
     #${PANEL_ID} .ls-toolbar label { display:inline-flex; align-items:center; gap:5px; cursor:pointer; }
     #${PANEL_ID} .ls-icon-btn { cursor:pointer; opacity:.7; font-size:13px; }
     #${PANEL_ID} .ls-icon-btn:hover { opacity:1; }
+    #${PANEL_ID} .ls-short { display:none; }
+
+    /* Narrow window (phones, or a desktop window resized small): country codes instead of names, short
+       rarity names, tighter cells — so a row fits without scrolling sideways. */
+    #${PANEL_ID} [data-body] { container-type:inline-size; }
+    @container (max-width: 560px) {
+      #${PANEL_ID} .ls-long { display:none; }
+      #${PANEL_ID} .ls-short { display:inline; }
+      #${PANEL_ID} .ls-table { font-size:12px; border-spacing:0 4px; }
+      #${PANEL_ID} .ls-table thead th { padding:2px 4px 4px; }
+      #${PANEL_ID} .ls-row > td { padding:6px 4px; }
+      #${PANEL_ID} .ls-row > td:first-child { padding-left:6px; }
+      #${PANEL_ID} .ls-row.qual > td:first-child { padding-left:4px; }
+      #${PANEL_ID} .ls-row > td:last-child { padding-right:6px; }
+      #${PANEL_ID} .ls-bt { max-width:none; }
+      #${PANEL_ID} .ls-pool { font-size:9px; padding:1px 4px; margin-right:4px; }
+      #${PANEL_ID} .ls-vs { display:none; }
+      #${PANEL_ID} .ls-side { display:block; line-height:1.35; }
+      #${PANEL_ID} .ls-round { font-size:10px; }
+      #${PANEL_ID} .ls-round-bar { width:44px; margin:2px 0 1px; }
+      #${PANEL_ID} .ls-rar { font-size:11.5px; padding:2px 6px; gap:3px; }
+      #${PANEL_ID} .ls-rar img { width:16px !important; height:16px !important; }
+    }
   `;
   let cssInjected = false;
   function ensureCSS() {
@@ -453,7 +485,9 @@
       ? `<img src="${esc(iconUrl)}" alt="" onerror="this.remove()" style="width:20px;height:20px;object-fit:contain;">`
       : "";
     // The icon already conveys the gear slot — no "boots"/"pants" text needed next to it.
-    return `<span class="ls-rar" style="color:${color};background:${color}22;border:1px solid ${color}66;">${icon}${esc(name)}</span>`;
+    const short = rar ? RARITY_SHORT[rar - 1] : (code || "?");
+    return `<span class="ls-rar" style="color:${color};background:${color}22;border:1px solid ${color}66;">${icon}` +
+      `<span class="ls-long">${esc(name)}</span><span class="ls-short">${esc(short)}</span></span>`;
   }
 
   // Defender listed first, same order as the Battle column ("def vs att"). The bar is two halves
@@ -600,7 +634,7 @@
       <tr class="ls-row${qual ? " qual" : ""}" data-row data-battle-id="${esc(r.id)}">
         <td>
           <div class="ls-bt">
-            ${qual ? `<span class="ls-check" title="You already have enough damage for this item">✓</span>` : ""}<span class="ls-pool" title="${poolTitle}">${poolLabel}</span>${flagImg(r.def.flag)}${esc(r.def.name)} <span style="opacity:0.45;">vs</span> ${flagImg(r.att.flag)}${esc(r.att.name)}
+            ${qual ? `<span class="ls-check" title="You already have enough damage for this item">✓</span>` : ""}<span class="ls-pool" title="${poolTitle}">${poolLabel}</span><span class="ls-side" title="${esc(r.def.name)}">${flagImg(r.def.flag)}${sideName(r.def)}</span><span class="ls-vs" style="opacity:0.45;"> vs </span><span class="ls-side" title="${esc(r.att.name)}">${flagImg(r.att.flag)}${sideName(r.att)}</span>
           </div>
         </td>
         <td>${roundCellHTML(liveByBattle.get(r.id))}</td>
@@ -613,7 +647,7 @@
       <table class="ls-table">
         <thead><tr>
           <th>Battle</th>
-          <th title="Round number · rounds won (defender–attacker) · ground points this round (first to ${POINTS_TO_WIN_ROUND})">Round</th>
+          <th title="Round number · rounds won (defender–attacker) · ground points this round (first to ${POINTS_TO_WIN_ROUND})"><span class="ls-long">Round</span><span class="ls-short">Rnd</span></th>
           <th class="r" title="Damage needed to snipe this item">Need</th>
           <th>Loot</th>
           <th class="r" title="Your own damage dealt in this pool — green once it's already enough">You</th>
@@ -621,7 +655,12 @@
         <tbody>${trs}</tbody>
       </table>`;
     body.querySelectorAll("[data-row]").forEach((row) => {
-      row.addEventListener("click", () => navigate("/battle/" + row.getAttribute("data-battle-id")));
+      row.addEventListener("click", () => {
+        navigate("/battle/" + row.getAttribute("data-battle-id"));
+        // On a phone the sheet covers the battle — get out of the way so you can fight right away.
+        const ow = window.WarEraOps.opsWindow;
+        if (ow && ow.isCompact && ow.isCompact()) ow.minimize();
+      });
     });
   }
 
@@ -844,6 +883,7 @@
     id: TAB_ID,
     title: "Loot sniper",
     gated: true,
+    feature: "loot-sniper", // only for members of one Discord server — hidden for everyone else
     mount(el) {
       settingsLoaded.then(() => {
         if (mountEl || !el.isConnected) return; // already mounted, or closed again before settings loaded

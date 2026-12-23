@@ -70,7 +70,7 @@
   let muMeta = {};
   let muListState = "idle"; // "idle" | "loading" | "ready"
   let ready = false;
-  let enabled = true;
+  let enabled = false;
   // Last-seen URL path, used to detect navigating to a battle page (clicking a battle pin on the
   // map navigates the SPA there without a full reload — see the pathname watcher in start() below).
   // Initialized at content-script injection time (not inside start()), so loading directly on a
@@ -179,7 +179,7 @@
   // "Country damage" feature must keep working (windows visible, lines drawable, polling running)
   // regardless of whether any tracker window is open/enabled, and vice versa. Set via the
   // "countryConfig" message, separate from "config" (which only ever touches `enabled`).
-  let countryEnabled = true;
+  let countryEnabled = false;
 
   const userCountry = new Map();     // userId -> countryId | null (null = resolving)
   const pendingByUser = new Map();   // userId -> [{battleId, side, dmg, t}]
