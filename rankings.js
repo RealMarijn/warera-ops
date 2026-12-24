@@ -15,11 +15,25 @@
 
   // WarEra's own UI now renders these rank tiles natively, so injecting our own copies would just
   // duplicate them — skip regardless of whether the real tile happens to be on the page yet.
+  // The label check in tryInject can't catch the ones WarEra renamed (Level = XP, Terrain = Ground,
+  // Premium months = Supporter months, ...), so they're listed here by key.
   const EXCLUDED_RANKING_KEYS = new Set([
     "userBounty",
     "userCasesOpened",
     "userGemsPurchased",
     "userMissionsClaimed",
+    "weeklyUserDamages", // "Weekly damages"
+    "userDamages", // "Total damages"
+    "userLevel", // "XP"
+    "userTerrain", // "Ground"
+    "userPremiumMonths", // "Supporter months"
+    "userPremiumGifts", // "Supporter gifts"
+    "userMilestoneTiers",
+    "userSkinsOwned",
+    "userMercenaryEarnings",
+    "userWealth",
+    "userReferrals",
+    "userSubscribers",
   ]);
 
   // Full standalone icons (own viewBox + fill) rather than paths for the shared stroke-based
@@ -38,7 +52,7 @@
 
   // Ranking categories that don't correspond to a real WarEra leaderboard — clicking them
   // shouldn't navigate anywhere.
-  const NON_NAVIGABLE_KEYS = new Set(["userEliteCasesOpened", "userHealth", "userHunger", "userDailyDmg"]);
+  const NON_NAVIGABLE_KEYS = new Set(["userEliteCasesOpened", "userDailyDmg"]);
 
   // `skills.health`/`skills.hunger` are bars, not a single number — show currentBarValue/value.
   function statFromBar(bar) {
@@ -56,8 +70,6 @@
         return value === undefined ? undefined : { value };
       },
     },
-    { key: "userHealth", getStat: () => statFromBar(state.skills?.health) },
-    { key: "userHunger", getStat: () => statFromBar(state.skills?.hunger) },
     {
       // Whitelist-gated backend call (see fetchDailyDmg below), not part of WarEra's own
       // rankings.* payload — no popup toggle, this is always attempted like the tax/proxy tiles
@@ -331,6 +343,10 @@
         </svg>
       `;
 
+      // The badge column also holds the reference tile's weekly change ("↓6.06k"); that number
+      // belongs to the cloned tile, not this stat, so drop it.
+      stripChangeIndicator(badgeOuter);
+
       const badgeInner = badgeOuter?.querySelector('[class*="chnava"]');
       const badgeNumber = badgeInner?.querySelector("span");
       if (stat?.rank != null && badgeInner && badgeNumber) {
@@ -355,6 +371,52 @@
     }
 
     return tile;
+  }
+
+  function stripChangeIndicator(badgeOuter) {
+    if (!badgeOuter) return;
+    const badge = badgeOuter.querySelector('[class*="chnava"]');
+    for (const el of Array.from(badgeOuter.querySelectorAll("*"))) {
+      if (!badgeOuter.contains(el) || (badge && (badge.contains(el) || el.contains(badge)))) continue;
+      if (/^[↑↓▲▼+\-−]/.test(el.textContent.trim())) el.remove();
+    }
+  }
+
+  // Colours match the game's own top bar (its health and hunger regen numbers).
+  // Health and hunger go in the profile header, after "Last connection", as extra label/value
+  // items cloned from the header's own items (so they pick up the game's styling). Found via the
+  // "Citizen since" label, the first item of that row.
+  const HEADER_ITEMS = [
+    { key: "hdr-health", label: "Health", icon: "userHealth", color: "#8fdca4", getStat: () => statFromBar(state.skills?.health) },
+    { key: "hdr-hunger", label: "Hunger", icon: "userHunger", color: "#dca27c", getStat: () => statFromBar(state.skills?.hunger) },
+  ];
+
+  function findHeaderRow() {
+    const label = Array.from(document.querySelectorAll("span")).find(
+      (el) => el.children.length === 0 && el.textContent.trim() === "Citizen since"
+    );
+    const item = label?.parentElement;
+    return item?.parentElement ? { row: item.parentElement, template: item } : null;
+  }
+
+  function injectHeader() {
+    const found = findHeaderRow();
+    if (!found) return;
+    const { row } = found;
+    const template = Array.from(row.children).filter((c) => !c.hasAttribute(MARKER_ATTR)).pop() || found.template;
+    for (const it of HEADER_ITEMS) {
+      const stat = it.getStat();
+      if (!stat || row.querySelector(`[${MARKER_ATTR}="${it.key}"]`)) continue;
+      const el = template.cloneNode(true);
+      el.setAttribute(MARKER_ATTR, it.key);
+      const labelEl = el.children[0];
+      const valueEl = el.children[1];
+      if (!labelEl || !valueEl) continue;
+      labelEl.textContent = it.label;
+      valueEl.innerHTML = `<span style="display:inline-flex;align-items:center;gap:4px;white-space:nowrap;color:${it.color}">${FULL_ICONS[it.icon]}<span></span></span>`;
+      valueEl.querySelector("span > span").textContent = stat.display;
+      row.appendChild(el);
+    }
   }
 
   // Today's battle damage — whitelist-gated backend call (see BACKEND_API.md's users/daily-dmg
@@ -443,6 +505,8 @@
       return;
     }
     if (!state.rankings) return; // still loading, or fetch failed/empty
+
+    injectHeader();
 
     const grid = findRankingsGrid();
     if (!grid) return;
