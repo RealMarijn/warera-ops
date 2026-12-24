@@ -173,9 +173,14 @@
   // children are ONLY item icons (an icon button with no text) and optionally a "+N" pill.
   let rowCache = null;
   const isPlusPill = (c) => /^\+\s*\d+$/.test(c.textContent.trim());
-  const isItemIcon = (c) =>
-    c.getAttribute("aria-haspopup") === "dialog" && !!c.querySelector("img") && !c.textContent.trim();
+  // An item icon: an image and no text. On desktop it's a popup button (aria-haspopup="dialog");
+  // on touch screens the game renders a plain tap target instead (no aria-haspopup), so don't
+  // require that attribute — "only images, no text" is what sets the loot row apart from the stats.
+  const isItemIcon = (c) => !!c.querySelector("img") && !c.textContent.trim();
+  // The stats line's case icon (case1/case2/toolbox, next to its count) is not equipment loot.
+  const isStatIcon = (c) => Array.from(c.querySelectorAll("img")).every((i) => /^(case\d*|toolbox)$/i.test(i.alt || ""));
   function isLootRow(el) {
+    if (isStatIcon(el)) return false;
     let items = 0;
     for (const c of el.children) {
       if (c.id === INLINE_ID) continue;
@@ -212,7 +217,10 @@
       let node = el;
       for (let i = 0; i < 4 && node.parentElement; i++) {
         const scope = node.parentElement;
-        const rows = Array.from(scope.querySelectorAll("div")).filter((d) => !node.contains(d) && isLootRow(d));
+        // Outermost matches only: an item's own inner wrappers (one image, no text) match too.
+        const rows = Array.from(scope.querySelectorAll("div"))
+          .filter((d) => !node.contains(d) && isLootRow(d))
+          .filter((d, _, all) => !all.some((o) => o !== d && o.contains(d)));
         if (rows.length) { found.push(rows[rows.length - 1]); break; }
         node = scope;
       }
