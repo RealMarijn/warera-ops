@@ -300,7 +300,13 @@
 
   const CSS = `
     #${PANEL_ID} .ls-table { width:100%; border-collapse:separate; border-spacing:0 5px; font-size:12.5px; }
-    #${PANEL_ID} .ls-table thead th { position:sticky; top:0; z-index:1; padding:3px 8px 6px; font-weight:600;
+    /* Filters + auto-switch stay on screen while the list scrolls. The window pane has 10px top
+       padding, so the bar sticks 10px higher and fills that strip itself (otherwise rows peek through). */
+    #${PANEL_ID} .ls-head { position:sticky; top:-10px; z-index:2; margin-top:-10px; padding-top:10px; background:rgb(12,18,20); }
+    #${PANEL_ID} .ls-row.target > td { box-shadow:inset 0 1px 0 #f0c968, inset 0 -1px 0 #f0c968; }
+    #${PANEL_ID} .ls-row.target > td:first-child { box-shadow:inset 1px 1px 0 #f0c968, inset 0 -1px 0 #f0c968; }
+    #${PANEL_ID} .ls-row.target > td:last-child { box-shadow:inset -1px 1px 0 #f0c968, inset 0 -1px 0 #f0c968; }
+    #${PANEL_ID} .ls-table thead th { position:sticky; top:calc(var(--ls-head-h, 0px) - 10px); z-index:1; padding:3px 8px 6px; font-weight:600;
       font-size:9px; letter-spacing:.4px; text-transform:uppercase; color:rgba(238,240,244,0.42); text-align:left;
       background:rgb(12,18,20); }
     #${PANEL_ID} .ls-table th.r, #${PANEL_ID} .ls-table td.r { text-align:right; }
@@ -412,12 +418,13 @@
     panel = document.createElement("div");
     panel.id = PANEL_ID;
     panel.innerHTML = `
+      <div class="ls-head" data-head>
       <div style="margin-bottom:8px;">
         <div style="font-size:9.5px;letter-spacing:.4px;text-transform:uppercase;opacity:0.5;margin-bottom:6px;">Rarities to snipe</div>
         <div data-rarities style="display:flex;flex-wrap:wrap;gap:5px;">${rarityChipsHTML()}</div>
       </div>
       <div class="ls-toolbar" style="margin-bottom:4px;">
-        <label title="When you've dealt enough damage in the battle you're on (for its cheapest snipe of the selected rarity), jump to the next-cheapest battle in this list you don't have yet. Keeps running while the window is minimized.">
+        <label title="When you've dealt enough damage for the item you're going for (the row you clicked — outlined in gold — or, if you came another way, every item listed for that battle), jump to the next-cheapest battle in this list you don't have yet. Keeps running while the window is minimized.">
           <input type="checkbox" data-auto ${autoSwitch ? "checked" : ""}> Auto-switch to next battle at
         </label>
         <select data-auto-pct title="100% = exactly the damage needed for the item. Shooting a bit more guards against others overtaking you.">${autoPctOptionsHTML()}</select>
@@ -430,9 +437,15 @@
       </div>
       <div data-auto-note style="font-size:10.5px;color:#f0c968;min-height:0;"></div>
       <div data-status style="padding:2px 0 4px;font-size:10px;opacity:0.6;"></div>
+      </div>
       <div data-body></div>
     `;
     mountEl.appendChild(panel);
+    // The column headers stick right under the (sticky) filter bar: keep its height in a CSS variable.
+    const head = panel.querySelector("[data-head]");
+    const syncHead = () => panel.style.setProperty("--ls-head-h", head.offsetHeight + "px");
+    syncHead();
+    if (typeof ResizeObserver === "function") new ResizeObserver(syncHead).observe(head);
     panel.querySelector("[data-refresh]").addEventListener("click", () => requestScan(true));
     panel.querySelector("[data-auto]").addEventListener("change", (e) => {
       browser.storage.local.set({ [AUTO_KEY]: e.target.checked });
@@ -649,8 +662,9 @@
       const approx = r.capped ? `<span title="Deeper than we scan — the real cutoff is a bit lower">≥</span>` : "";
       const own = ownByKey[rowKey(r)];
       const qual = isQual(r);
+      const aimed = !!(target && target.key === targetKey(r));
       return `
-      <tr class="ls-row${qual ? " qual" : ""}" data-row data-battle-id="${esc(r.id)}">
+      <tr class="ls-row${qual ? " qual" : ""}${aimed ? " target" : ""}" data-row data-battle-id="${esc(r.id)}" data-target-key="${esc(targetKey(r))}"${aimed ? ` title="Auto-switch waits until you have enough damage for this item"` : ""}>
         <td>
           <div class="ls-bt">
             ${qual ? `<span class="ls-check" title="You already have enough damage for this item">✓</span>` : ""}<span class="ls-pool" title="${poolTitle}">${poolLabel}</span><span class="ls-side" title="${esc(r.def.name)}">${flagImg(r.def.flag)}${sideName(r.def)}</span><span class="ls-vs" style="opacity:0.45;"> vs </span><span class="ls-side" title="${esc(r.att.name)}">${flagImg(r.att.flag)}${sideName(r.att)}</span>
@@ -675,6 +689,10 @@
       </table>`;
     body.querySelectorAll("[data-row]").forEach((row) => {
       row.addEventListener("click", () => {
+        // Remember WHICH item you went for — a battle can list a cheap Uncommon and a pricier Rare in
+        // the same pool, and auto-switch must wait for the one you picked.
+        target = { key: row.getAttribute("data-target-key"), battleId: row.getAttribute("data-battle-id") };
+        scheduleRender();
         navigate("/battle/" + row.getAttribute("data-battle-id"));
         // On a phone the sheet covers the battle — get out of the way so you can fight right away.
         const ow = window.WarEraOps.opsWindow;
@@ -756,7 +774,7 @@
           for (const r of selected) {
             const c = entry.cheapest[r];
             if (!c) continue;
-            rows.push({ id: battleId, pool: p.pool, rid: p.pool === "round" ? meta.roundId : undefined,
+            rows.push({ id: battleId, pool: p.pool, rid: p.pool === "round" ? meta.roundId : undefined, rar: r,
               dmg: c.value, code: c.code, capped: entry.capped && r === entry.coveredDownTo,
               att: meta.att, def: meta.def });
           }
@@ -785,11 +803,17 @@
 
   // ── auto-switch to the next battle ───────────────────────────────────────────
   // "Done" for a row = your damage in that row's pool is at least autoPct% of what the item needs.
-  // The battle you're on counts as done once its CHEAPEST listed row (for the selected rarities) is
-  // done; then we jump to the cheapest row elsewhere that isn't done yet. `need` is the last scan's
-  // snapshot (refreshed every 2 min) — hence the >100% options, to absorb others overtaking you.
+  // Which row counts on the battle you're on: the item you're going for — the row you clicked in this
+  // list, or the row auto-switch brought you to (a battle can list a cheap Uncommon AND a pricier Rare
+  // in the same pool; reaching the Uncommon must not make it leave while you're after the Rare).
+  // Arrived some other way (or that item is no longer listed)? Then the battle is done once EVERY row
+  // listed for it is done. Then we jump to the cheapest row elsewhere that isn't done yet. `need` is
+  // the last scan's snapshot (refreshed every 2 min) — hence the >100% options, to absorb others
+  // overtaking you.
   const recentlyLeft = new Map(); // battleId -> when we auto-switched away from it
   let lastAutoSwitchAt = 0;
+  let target = null; // { key, battleId } — the item you're going for
+  const targetKey = (r) => r.id + ":" + r.pool + ":" + r.rar;
 
   function currentBattleId() {
     const m = location.pathname.match(/^\/battle\/([a-f0-9]{24})/i);
@@ -809,20 +833,24 @@
     if (!cur) return;
     const here = lastRows.filter((r) => r.id === cur);
     if (!here.length) return;
-    const target = here.reduce((a, b) => (a.dmg <= b.dmg ? a : b));
-    if (!isDone(target)) return;
+    const aimed = target && target.battleId === cur ? here.find((r) => targetKey(r) === target.key) : null;
+    const goal = aimed || here.reduce((a, b) => (a.dmg >= b.dmg ? a : b)); // else: every listed row here
+    if (!isDone(goal)) return;
     const now = Date.now();
     if (now - lastAutoSwitchAt < AUTO_COOLDOWN_MS) return;
     const next = lastRows.slice().sort((a, b) => a.dmg - b.dmg).find((r) =>
       r.id !== cur && !isDone(r) && !(now - (recentlyLeft.get(r.id) || 0) < AUTO_REVISIT_BLOCK_MS));
     const time = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    const what = (r) => `${RARITY_NAMES[(r.rar || itemRarity(r.code) || 1) - 1]} in ${r.def.name} vs ${r.att.name}`;
     if (!next) {
-      setAutoNote(`${time} · ${autoPct}% reached here, but there's no other battle left to snipe.`);
+      setAutoNote(`${time} · ${autoPct}% reached for the ${what(goal)}, but there's no other battle left to snipe.`);
       return;
     }
     recentlyLeft.set(cur, now);
     lastAutoSwitchAt = now;
-    setAutoNote(`${time} · ${autoPct}% reached in ${target.def.name} vs ${target.att.name} — switched to ${next.def.name} vs ${next.att.name}.`);
+    target = { key: targetKey(next), battleId: next.id };
+    setAutoNote(`${time} · ${autoPct}% reached for the ${what(goal)} — switched to the ${what(next)}.`);
+    scheduleRender();
     navigate("/battle/" + next.id);
   }
 
