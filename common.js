@@ -114,13 +114,17 @@
   // own always-fixed app-root wrapper doesn't qualify). WarEra's floating windows (chat, dialogs) are
   // each a modestly-sized fixed-position card, confirmed against the chat window's own saved DOM
   // (explicit left/bottom/transform positioning, a width well under the viewport).
+  // Only elements the game itself already stacks with an explicit z-index count (the chat window
+  // has one). The side menus (#layout-left-icons / #layout-right-icons) are fixed with z-index
+  // auto, which keeps them under the page window; giving them our 100000+ z-index on a tap made
+  // them float over every page (chat, Progression, battles) until the next reload.
   function findForeignFloatingRoot(target) {
     let el = target;
     while (el && el !== document.body && el !== document.documentElement) {
       if (!isOurs(el)) {
         let cs;
         try { cs = getComputedStyle(el); } catch (_) { cs = null; }
-        if (cs && cs.position === "fixed") {
+        if (cs && cs.position === "fixed" && cs.zIndex && cs.zIndex !== "auto" && !/^layout-/.test(el.id || "")) {
           const r = el.getBoundingClientRect();
           if (r.width > 0 && r.height > 0 && r.width < window.innerWidth * 0.9 && r.height < window.innerHeight * 0.9) {
             return el;
