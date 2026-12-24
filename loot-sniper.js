@@ -47,6 +47,7 @@
   const RARITIES_KEY = "lootSniperRarities";
   const AUTO_KEY = "lootSniperAutoSwitch";        // default off
   const AUTO_PCT_KEY = "lootSniperAutoSwitchPct"; // 100 | 125 | 150 | 175 | 200
+  const HIDE_QUAL_KEY = "lootSniperHideQualified"; // default off — hide rows you already have enough damage for
   const AUTO_COOLDOWN_MS = 8000;             // never auto-switch twice within this window
   const AUTO_REVISIT_BLOCK_MS = 10 * 60000;  // don't auto-switch back into a battle we just left
   const POINTS_TO_WIN_ROUND = 300;           // WarEra's pointsToWinRound (from its frontend bundle)
@@ -420,6 +421,9 @@
           <input type="checkbox" data-auto ${autoSwitch ? "checked" : ""}> Auto-switch to next battle at
         </label>
         <select data-auto-pct title="100% = exactly the damage needed for the item. Shooting a bit more guards against others overtaking you.">${autoPctOptionsHTML()}</select>
+        <label title="Hide the items you've already dealt enough damage for (the green ✓ rows)">
+          <input type="checkbox" data-hide-qual ${hideQualified ? "checked" : ""}> Hide loot I already get
+        </label>
         <span style="flex:1 1 auto;"></span>
         <span data-countdown title="Time until the next automatic battle refresh" style="opacity:0.5;white-space:nowrap;"></span>
         <span class="ls-icon-btn" data-refresh title="Rescan now (auto-updates every ~2 min)">&#8635;</span>
@@ -432,6 +436,9 @@
     panel.querySelector("[data-refresh]").addEventListener("click", () => requestScan(true));
     panel.querySelector("[data-auto]").addEventListener("change", (e) => {
       browser.storage.local.set({ [AUTO_KEY]: e.target.checked });
+    });
+    panel.querySelector("[data-hide-qual]").addEventListener("change", (e) => {
+      browser.storage.local.set({ [HIDE_QUAL_KEY]: e.target.checked });
     });
     panel.querySelector("[data-auto-pct]").addEventListener("change", (e) => {
       browser.storage.local.set({ [AUTO_PCT_KEY]: parseInt(e.target.value, 10) });
@@ -476,13 +483,20 @@
     el.textContent = `next in ${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
   }
 
+  // Hide an item icon that fails to load. Done with one listener rather than an inline
+  // onerror="..." attribute: WarEra's Content-Security-Policy blocks inline handlers, so every
+  // re-render logged a CSP error (and sent the site a violation report) for each icon.
+  document.addEventListener("error", (e) => {
+    const t = e.target;
+    if (t && t.tagName === "IMG" && t.classList && t.classList.contains("wops-ico")) t.remove();
+  }, true);
   function lootBadgeHTML(code) {
     const rar = itemRarity(code);
     const name = rar ? RARITY_NAMES[rar - 1] : (code || "?");
     const color = rar ? RARITY_COLORS[rar - 1] : "#eef0f4";
     const iconUrl = equipmentIconUrl(code);
     const icon = iconUrl
-      ? `<img src="${esc(iconUrl)}" alt="" onerror="this.remove()" style="width:20px;height:20px;object-fit:contain;">`
+      ? `<img class="wops-ico" src="${esc(iconUrl)}" alt="" style="width:20px;height:20px;object-fit:contain;">`
       : "";
     // The icon already conveys the gear slot — no "boots"/"pants" text needed next to it.
     const short = rar ? RARITY_SHORT[rar - 1] : (code || "?");
@@ -623,13 +637,18 @@
       body.innerHTML = `<div style="opacity:0.6;padding:8px 2px;">${scanning ? "Scanning…" : "No snipeable loot of the selected rarities in any ongoing battle right now."}</div>`;
       return;
     }
-    const sorted = rows.slice().sort((a, b) => a.dmg - b.dmg);
+    const isQual = (r) => { const o = ownByKey[rowKey(r)]; return !!(o && o.position >= 1 && o.value >= r.dmg); };
+    const sorted = rows.filter((r) => !(hideQualified && isQual(r))).sort((a, b) => a.dmg - b.dmg);
+    if (!sorted.length) {
+      body.innerHTML = `<div style="opacity:0.6;padding:8px 2px;">You already have enough damage for every listed item${scanning ? " so far — still scanning…" : "."} Untick "Hide loot I already get" to see them.</div>`;
+      return;
+    }
     const trs = sorted.map((r) => {
       const poolLabel = r.pool === "battle" ? "BTL" : "RND";
       const poolTitle = r.pool === "battle" ? "Cumulative across the whole battle" : "Resets every round";
       const approx = r.capped ? `<span title="Deeper than we scan — the real cutoff is a bit lower">≥</span>` : "";
       const own = ownByKey[rowKey(r)];
-      const qual = !!(own && own.position >= 1 && own.value >= r.dmg);
+      const qual = isQual(r);
       return `
       <tr class="ls-row${qual ? " qual" : ""}" data-row data-battle-id="${esc(r.id)}">
         <td>
@@ -814,7 +833,8 @@
   let tabShown = false;
   let autoSwitch = false;
   let autoPct = 100;
-  let selectedRarities = new Set([6]); // Mythic by default — exclusive single-select, cheapest to scan
+  let hideQualified = false;
+  let selectedRarities = new Set(ALL_RARITIES); // "All" by default (heaviest scan, but what most people want to see first)
   let refreshTimer = null;
   let ownPollTimer = null;
   let countdownTimer = null;
@@ -865,6 +885,12 @@
       schedulePolling();
       checkAutoSwitch();
     }
+    if (HIDE_QUAL_KEY in changes) {
+      hideQualified = changes[HIDE_QUAL_KEY].newValue === true;
+      const box = document.getElementById(PANEL_ID)?.querySelector("[data-hide-qual]");
+      if (box) box.checked = hideQualified;
+      scheduleRender();
+    }
     if (AUTO_PCT_KEY in changes) {
       autoPct = AUTO_PCTS.includes(changes[AUTO_PCT_KEY].newValue) ? changes[AUTO_PCT_KEY].newValue : 100;
       const sel = document.getElementById(PANEL_ID)?.querySelector("[data-auto-pct]");
@@ -873,8 +899,9 @@
     }
   });
 
-  const settingsLoaded = browser.storage.local.get([RARITIES_KEY, AUTO_KEY, AUTO_PCT_KEY]).then((v) => {
+  const settingsLoaded = browser.storage.local.get([RARITIES_KEY, AUTO_KEY, AUTO_PCT_KEY, HIDE_QUAL_KEY]).then((v) => {
     if (Array.isArray(v[RARITIES_KEY])) selectedRarities = new Set(v[RARITIES_KEY]);
+    hideQualified = v[HIDE_QUAL_KEY] === true;
     autoSwitch = v[AUTO_KEY] === true;
     autoPct = AUTO_PCTS.includes(v[AUTO_PCT_KEY]) ? v[AUTO_PCT_KEY] : 100;
   });

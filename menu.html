@@ -52,6 +52,14 @@
         letter-spacing: 0.2px;
         margin: 0 0 2px;
       }
+      h1 .version {
+        font-size: 10.5px;
+        font-weight: 500;
+        letter-spacing: 0;
+        margin-left: 6px;
+        opacity: 0.5;
+        font-variant-numeric: tabular-nums;
+      }
       .sub {
         font-size: 11px;
         color: var(--muted);
@@ -239,7 +247,7 @@
   </head>
   <body>
     <div class="wrap">
-      <h1>WarEra Ops</h1>
+      <h1>WarEra Ops<span class="version" id="ops-version"></span></h1>
       <p class="sub">Extra stats and live battle overlays for WarEra.</p>
 
       <div class="row">
@@ -289,7 +297,7 @@
       <div class="row">
         <span class="label">
           <span>Floating button (phones)</span>
-          <small>On a phone-sized screen, a small WarEra Ops button opens this window. Drag it up or down to move it.</small>
+          <small>On a phone-sized screen, a small WarEra Ops button opens this window. Drag it anywhere to move it.</small>
         </span>
         <label class="switch">
           <input type="checkbox" id="toggle-launcher" checked />
