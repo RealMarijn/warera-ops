@@ -12,7 +12,10 @@
 (function () {
   const MARKER_ATTR = "data-warera-ops-battle-total";
   const MAX_PAGES = 200; // safety cap in case pagination never terminates
-  const REQUEST_SPACING_MS = 600;
+  // The API allows 100 requests/min in total, shared with the game itself — 600 ms here (≈100/min)
+  // used the whole budget on its own while a big round was being summed, so the player's own hits
+  // queued behind it. 1500 ms keeps this under 40/min.
+  const REQUEST_SPACING_MS = 1500;
 
   // Which (battleId, roundId) the user is actually looking at right now — set at the top of
   // sync() on every pass. A pagination sweep for a tab the user has since switched away from
@@ -420,6 +423,15 @@
     const leaderboard = findLeaderboardContainer();
     if (!battleId || !leaderboard) return;
 
+    // Nothing to do (and nothing to fetch — not even the round list) until the ranking actually
+    // shows money.
+    const columns = findColumns(leaderboard);
+    if (!columns.some((c) => columnShowsMoney(c))) {
+      document.querySelectorAll(`[${MARKER_ATTR}]`).forEach((el) => el.remove());
+      activeSelectionKey = null; // stops a sweep still running for the money view you just left
+      return;
+    }
+
     let roundId = null;
     const activeTab = findActiveRoundTab();
     if (activeTab?.kind === "round") {
@@ -429,7 +441,6 @@
     }
     activeSelectionKey = `${battleId}|${roundId || "all"}`;
 
-    const columns = findColumns(leaderboard);
     const headers = findHeaderLabels(leaderboard);
 
     if (columns.length >= 2) {

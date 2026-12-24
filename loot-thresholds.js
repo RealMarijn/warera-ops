@@ -43,7 +43,8 @@
   const FEATURE_KEY = "lootThresholdsEnabled";
   const MARKER = "data-warera-ops-loot-thresholds";
   const MAX_PAGES = 100;       // safety cap (×100 ranks) — matches the backend's own loot.py scan depth
-  const PAGE_CONCURRENCY = 6;  // parallel ranking-page fetches once we know how many pages exist
+  const PAGES_PER_BATCH = 20;  // ranking pages per batched tRPC request (counts as 1 against the rate limit)
+  const BATCH_CONCURRENCY = 2; // batched requests in flight at once, per pool
   const CACHE_TTL_MS = 300000; // re-scan a battle at most this often; thresholds drift slowly
 
   // Anchor: the game's own literal `id="attacker-hit-button"` / `id="defender-hit-button"` — the big
@@ -80,11 +81,27 @@
   }
 
   // ── anchor: the game's own ATTACK/DEFEND button (id="attacker-hit-button" / "defender-hit-button")
+  // Usually only one of the two ids exists (you only get an action button for your own side), but in
+  // a battle without orders BOTH do: your side's wide ATTACK/DEFEND button and the other side's small
+  // locked box (lock + flag + switch icon). Reported: fighting for the defender, the attacker's locked
+  // box was found first and the lines got squeezed (and clipped) under it. So take the one that isn't
+  // disabled and is widest — the real action button is always much wider than the locked box.
+  function pickHitButton() {
+    const btns = ["attacker-hit-button", "defender-hit-button"]
+      .map((id) => document.getElementById(id)).filter(Boolean);
+    if (btns.length < 2) return btns[0] || null;
+    const score = (b) => {
+      const off = b.disabled || b.getAttribute("aria-disabled") === "true";
+      return (off ? 0 : 1e6) + (b.getBoundingClientRect().width || 0);
+    };
+    return btns.sort((a, b) => score(b) - score(a))[0];
+  }
+
   function findAnchor() {
-    const btn = document.getElementById("attacker-hit-button") || document.getElementById("defender-hit-button");
+    const btn = pickHitButton();
     if (!btn) return null;
-    // Only ONE of attacker-hit-button/defender-hit-button exists for a given viewer (you only get an
-    // action button for your own side), so btn.parentElement alone is a narrow single-side column —
+    // Normally only one hit button exists for a given viewer (see pickHitButton), so
+    // btn.parentElement alone is a narrow single-side column —
     // reported directly, it made the row sit off to whichever side that button happened to be on
     // instead of centered under the whole DEFEND/RESIST action row. Climb from there to the widest
     // nearby ancestor that's still part of that row (not the whole page), using width as the signal:
@@ -114,7 +131,7 @@
   }
 
   // "descending → deepest wins" is only true WITHIN a single page's own item order (shallow to deep).
-  // Pages are fetched in PARALLEL (forged cursors, bounded by PAGE_CONCURRENCY — see scanPool below)
+  // Pages are fetched in PARALLEL (forged cursors, in batches — see scanPool below)
   // and merged in whatever order they happen to resolve, not rank order — a shallower page completing
   // AFTER a deeper one used to silently overwrite the correct (cheaper) deep value with a more
   // expensive shallow one. Confirmed live: a battle whose true cheapest Uncommon was ~84 damage (near
@@ -165,7 +182,7 @@
   // ── scan: lowest (deepest) loot value per rarity in one pool (battle-cumulative or current-round) ─
   // Page 1 is fetched alone (no cursor) since it's the only way to learn the ranking's total size
   // (`itemCount`) — every remaining page's starting rank is then already known, so they're all fetched
-  // AT ONCE via forged cursors (bounded by PAGE_CONCURRENCY) instead of one round trip at a time. This
+  // AT ONCE via forged cursors (batched, see below) instead of one round trip at a time. This
   // also reads to the ranking's true end rather than stopping at the first loot-free page — a tier
   // isn't guaranteed to be one neat contiguous band of ranks, so an early stop risked missing a
   // cheaper instance of a rarity that reappeared deeper down.
@@ -186,13 +203,25 @@
     const pageStarts = [];
     for (let p = 1; p < totalPages; p++) pageStarts.push(p * 100);
 
-    await forEachLimit(pageStarts, PAGE_CONCURRENCY, async (startRank) => {
+    // The remaining pages go out as tRPC batches of PAGES_PER_BATCH — one HTTP request each, and the
+    // API's rate limit (100 requests/min, shared with the game itself) counts a batch as ONE request.
+    // A big battle used to cost up to ~200 separate requests per visit (both pools), enough to use up
+    // the whole minute's budget and make the game's own hits and page loads wait; now it's ~10.
+    const batches = [];
+    for (let i = 0; i < pageStarts.length; i += PAGES_PER_BATCH) batches.push(pageStarts.slice(i, i + PAGES_PER_BATCH));
+    await forEachLimit(batches, BATCH_CONCURRENCY, async (starts) => {
       if (battleId !== state.battleId) return; // navigated away mid-scan
-      const input = Object.assign({ side: "merged", type: "user", dataType: "damage", limit: 100, cursor: forgeCursor(startRank) }, rankIdParam);
-      let page;
-      try { page = await api("battleRanking.getRanking", input); } catch (_) { return; }
+      const calls = starts.map((startRank) => ({
+        endpoint: "battleRanking.getRanking",
+        params: Object.assign({ side: "merged", type: "user", dataType: "damage", limit: 100, cursor: forgeCursor(startRank) }, rankIdParam),
+      }));
+      let arr;
+      try { arr = await browser.runtime.sendMessage({ type: "WARERA_OPS_FETCH_BATCH", calls }); } catch (_) { return; }
       if (battleId !== state.battleId) return;
-      mergeCheapest(cheapest, (page && page.items) || []);
+      for (const r of Array.isArray(arr) ? arr : []) {
+        const page = r && r.result ? r.result.data : null;
+        mergeCheapest(cheapest, (page && page.items) || []);
+      }
       if (onProgress) onProgress(cheapest);
     });
     return cheapest;
@@ -204,52 +233,70 @@
   // breathing room around it, visibly bulky). A small coloured circle (not a star — also requested)
   // plus just the number, no repeated "DMG" label (that's in the tooltip instead), tight line-height.
   // One line per pool (battle-cumulative / current-round), each itself a single line.
-  function poolLineHTML(label, title, cheapest, scanning) {
-    const parts = [];
-    for (let r = 2; r <= 6; r++) { // Uncommon(green) .. Mythic(red); common is never worth showing
-      const c = cheapest[r];
-      if (!c) continue;
-      const col = RARITY_COLORS[r - 1];
-      parts.push(
-        `<div title="${esc(RARITY_NAMES[r - 1])}${c.code ? " · " + esc(String(c.code).replace(/\d+$/, "")) : ""} — ${esc(fmtDamage(c.value))} damage" style="display:flex;align-items:center;gap:4px;line-height:1.35;white-space:nowrap;">` +
-        `<span style="display:inline-block;width:6px;height:6px;min-width:6px;border-radius:50%;background:${col};"></span>` +
-        `<span style="font-weight:700;">${esc(fmtDamage(c.value))}</span></div>`
-      );
+  // Laid out as a small table — one column per rarity, one row per pool — so the battle and round
+  // values for the same rarity sit right above each other, in one dark panel that reads as a single
+  // block under the button instead of two loose lines.
+  function cellHTML(r, c, poolName, scanning) {
+    if (!c) {
+      return `<span style="opacity:.28;text-align:center;">${scanning ? "…" : "–"}</span>`;
     }
-    const tag = `<span title="${esc(title)}" style="opacity:0.45;font-size:8px;letter-spacing:.4px;text-transform:uppercase;">${esc(label)}${scanning ? " …" : ""}</span>`;
-    if (!parts.length) return tag + `<span style="opacity:0.4;">${scanning ? "scanning…" : "no loot"}</span>`;
-    return tag + parts.join("");
+    const kind = c.code ? " · " + String(c.code).replace(/\d+$/, "") : "";
+    const tip = `${RARITY_NAMES[r - 1]}${kind} (${poolName}): deal at least ${fmtDamage(c.value)} damage`;
+    return `<span title="${esc(tip)}" style="display:flex;align-items:center;gap:5px;white-space:nowrap;">` +
+      `<span style="width:7px;height:7px;min-width:7px;border-radius:50%;background:${RARITY_COLORS[r - 1]};box-shadow:0 0 5px ${RARITY_COLORS[r - 1]}88;"></span>` +
+      `<span style="font-weight:700;">${esc(fmtDamage(c.value))}</span></span>`;
+  }
+
+  function tableHTML(pools, scanning) {
+    const rars = [];
+    for (let r = 2; r <= 6; r++) { // Uncommon(green) .. Mythic(red); common is never worth showing
+      if (pools.some((p) => p.cheapest[r])) rars.push(r);
+    }
+    const panel = "display:inline-block;max-width:100%;overflow-x:auto;scrollbar-width:none;box-sizing:border-box;" +
+      "padding:4px 12px;border-radius:9px;background:rgba(8,12,16,.55);border:1px solid rgba(255,255,255,.07);";
+    if (!rars.length) {
+      return `<div style="${panel}"><span style="opacity:.55;">${scanning ? "Scanning loot thresholds…" : "No loot in this battle"}</span></div>`;
+    }
+    const label = (p) => `<span title="${esc(p.title)}" style="opacity:.5;font-size:9px;font-weight:600;letter-spacing:.6px;text-transform:uppercase;">${esc(p.label)}</span>`;
+    let cells = "";
+    for (const p of pools) {
+      cells += label(p) + rars.map((r) => cellHTML(r, p.cheapest[r], p.label.toLowerCase(), scanning)).join("");
+    }
+    const grid = `display:grid;grid-template-columns:auto repeat(${rars.length},auto);align-items:center;column-gap:14px;row-gap:2px;`;
+    const status = scanning
+      ? `<div style="opacity:.4;font-size:9px;text-align:center;margin-top:1px;">scanning deeper ranks…</div>` : "";
+    return `<div style="${panel}"><div style="${grid}">${cells}</div>${status}</div>`;
   }
 
   function ensureRow() {
-    let row = document.querySelector(`[${MARKER}]`);
-    if (row && row.isConnected) return row;
     const anchor = findAnchor();
-    if (!anchor || !anchor.parentElement) return null;
-    row = document.createElement("div");
-    row.setAttribute(MARKER, "1");
-    Object.assign(row.style, {
-      display: "flex", flexDirection: "column", alignItems: "center", gap: "2px",
-      flexBasis: "100%", width: "100%", // own line(s) below the anchor, spanning (and centered in) the
-      padding: "2px 2px", margin: "2px 0 0", fontFamily: "Saira, system-ui, sans-serif", // full action row
-      fontSize: "10px", color: "#eef0f4",
-    });
+    let row = document.querySelector(`[${MARKER}]`);
+    if (row && row.isConnected && (!anchor || row.previousElementSibling === anchor)) return row;
+    if (!anchor || !anchor.parentElement) return row && row.isConnected ? row : null;
+    if (!row) {
+      row = document.createElement("div");
+      row.setAttribute(MARKER, "1");
+      Object.assign(row.style, {
+        display: "flex", flexDirection: "column", alignItems: "center",
+        flexBasis: "100%", width: "100%", // own line below the anchor, centered under the action row
+        padding: "2px", margin: "16px 0 0", boxSizing: "border-box", // clear of the game's health bar under the button
+        fontFamily: "Saira, system-ui, sans-serif", fontSize: "11px", lineHeight: "1.4",
+        color: "#eef0f4", fontVariantNumeric: "tabular-nums",
+      });
+    }
+    // (Re)place it right after the anchor — also moves it when the anchor changed, e.g. after
+    // switching sides in a battle without orders.
     anchor.parentElement.insertBefore(row, anchor.nextSibling);
     return row;
-  }
-
-  function poolRowStyle() {
-    return `display:flex;flex-direction:row;flex-wrap:nowrap;align-items:center;justify-content:center;gap:8px;overflow-x:auto;scrollbar-width:none;max-width:100%;`;
   }
 
   function paint() {
     const row = ensureRow();
     if (!row) return;
-    let html = `<div style="${poolRowStyle()}">` + poolLineHTML("Battle", "Cumulative across the whole battle", state.cheapestBattle || {}, state.scanning) + `</div>`;
-    if (state.roundId) {
-      html += `<div style="${poolRowStyle()}">` + poolLineHTML("Round", "Resets every round", state.cheapestRound || {}, state.scanning) + `</div>`;
-    }
-    row.innerHTML = html;
+    const pools = [{ label: "Battle", title: "Cumulative across the whole battle", cheapest: state.cheapestBattle || {} }];
+    if (state.roundId) pools.push({ label: "Round", title: "Resets every round", cheapest: state.cheapestRound || {} });
+    const html = tableHTML(pools, state.scanning);
+    if (row._html !== html) { row.innerHTML = html; row._html = html; }
   }
 
   // ── state + lifecycle ────────────────────────────────────────────────────────────────────────────

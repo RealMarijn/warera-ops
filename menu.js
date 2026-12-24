@@ -21,10 +21,14 @@
 //
 // Returns { show, hide } so the embedding tab can pause the server-connection poll while hidden.
 function initSettings(root) {
-  const versionEl = root.getElementById("ops-version");
-  if (versionEl) {
-    try { versionEl.textContent = "v" + browser.runtime.getManifest().version; } catch (_) {}
-  }
+  // The heading's version is hidden in the floating window's Settings tab; the footer one shows there.
+  try {
+    const v = browser.runtime.getManifest().version;
+    const versionEl = root.getElementById("ops-version");
+    if (versionEl) versionEl.textContent = "v" + v;
+    const footEl = root.getElementById("ops-version-foot");
+    if (footEl) footEl.textContent = "WarEra Ops v" + v;
+  } catch (_) {}
   const toggles = [
     { el: root.getElementById("toggle-stats"), key: "warera-ops-enabled", defaultOn: true },
     { el: root.getElementById("toggle-dmg"), key: "wdlEnabled", defaultOn: false },
@@ -292,9 +296,31 @@ function initSettings(root) {
   function show() {
     if (connTimer) return;
     if (!connRowEl.hidden) checkConnection();
+    refreshApiUse();
     connTimer = setInterval(() => {
       if (!connRowEl.hidden) checkConnection();
+      refreshApiUse();
     }, 4000);
+  }
+
+  // How much of WarEra's API rate limit (100 requests/min, shared with the game itself) WarEra Ops
+  // used in the last minute — from background.js's counter. Helps tell whether the extension is the
+  // reason the game feels slow (it isn't, while this stays well below the limit).
+  const apiUseEl = root.getElementById("api-use");
+  async function refreshApiUse() {
+    if (!apiUseEl) return;
+    let s = null;
+    try { s = await browser.runtime.sendMessage({ type: "WARERA_OPS_API_STATS" }); } catch (_) {}
+    if (!s) { apiUseEl.textContent = ""; return; }
+    const limit = s.limit || 100;
+    let text = `Game API: ${s.lastMinute} request${s.lastMinute === 1 ? "" : "s"} by WarEra Ops in the last minute (the game allows ${limit}/min, shared with the game itself)`;
+    if (typeof s.remaining === "number") text += ` · ${s.remaining} left right now`;
+    if (s.blockedFor > 0) text += ` · rate limited, paused for ${s.blockedFor}s`;
+    else if (s.last429Ago !== null && s.last429Ago < 600) text += ` · last rate limit ${Math.round(s.last429Ago / 60)} min ago`;
+    apiUseEl.textContent = text + ".";
+    apiUseEl.title = (s.top && s.top.length ? "Most requests: " + s.top.map(([k, n]) => `${k} (${n})`).join(", ") + ". " : "") +
+      "Counts what goes through the extension's background — all the heavy features (loot sniper, loot thresholds, money totals, rankings). A few small direct calls aren't counted.";
+    apiUseEl.classList.toggle("warn", s.blockedFor > 0 || s.lastMinute >= limit * 0.5);
   }
   function hide() {
     if (connTimer) { clearInterval(connTimer); connTimer = null; }

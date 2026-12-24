@@ -89,12 +89,23 @@
     }
     return countriesPromise;
   }
-  async function companyName(id) {
-    if (nameCache.has(id)) return nameCache.get(id);
-    let name = null;
-    try { const c = await publicApi("company.getById", { companyId: id }); name = (c && c.name) || null; } catch (_) {}
-    nameCache.set(id, name);
-    return name;
+  // Name + automated-engine level (activeUpgradeLevels.automatedEngine) from company.getById. Only the
+  // name is cached for good — the engine can be upgraded, so it's re-read with every data load.
+  async function companyInfo(id) {
+    let name = nameCache.get(id) || null, engineLevel = null;
+    try {
+      const c = await publicApi("company.getById", { companyId: id });
+      if (c && c.name) { name = c.name; nameCache.set(id, name); }
+      const lvl = c && c.activeUpgradeLevels && c.activeUpgradeLevels.automatedEngine;
+      if (typeof lvl === "number") engineLevel = lvl;
+    } catch (_) {}
+    return { name, engineLevel };
+  }
+  // The company production bonus the game applies to the engine (company.getProductionBonus → total).
+  // Only needed where Talks to Machines can matter, so only fetched when someone has that trait.
+  async function companyBonus(id) {
+    try { const b = await publicApi("company.getProductionBonus", { companyId: id }); return b && typeof b.total === "number" ? b.total : null; }
+    catch (_) { return null; }
   }
   async function fetchData() {
     const userId = await ownUserId();
@@ -107,18 +118,21 @@
       const r = await authed("employee.getCompanyRosters", { companyIds: chunk });
       if (Array.isArray(r)) rosters.push(...r);
     }
-    const [pp, tools, names, countries] = await Promise.all([
+    const machines = rosters.some((r) => (r.employees || []).some((e) => W.hasTrait(e, "talksToMachines")));
+    const [pp, tools, infos, countries, bonuses] = await Promise.all([
       loadPp(),
       authed("tool.getMine").catch(() => null),
-      Promise.all(ids.map(companyName)),
+      Promise.all(ids.map(companyInfo)),
       loadCountries(),
+      machines ? Promise.all(ids.map(companyBonus)) : Promise.resolve([]),
     ]);
     const byId = new Map(rosters.map((r) => [String(r.companyId), r]));
     const companies = ids.map((id, i) => {
       const r = byId.get(id) || { employees: [], hourly: {} };
       const h = r.hourly || {};
-      return { id, name: names[i] || `Company ${i + 1}`, itemCode: h.itemCode || null, cap: typeof h.cap === "number" ? h.cap : 3,
-        disabled: !!h.ifEnabled || (r.employees || []).some((e) => e.companyDisabled), hourly: h, employees: r.employees || [] };
+      return { id, name: infos[i].name || `Company ${i + 1}`, itemCode: h.itemCode || null, cap: typeof h.cap === "number" ? h.cap : 3,
+        disabled: !!h.ifEnabled || (r.employees || []).some((e) => e.companyDisabled), hourly: h, employees: r.employees || [],
+        engineLevel: infos[i].engineLevel, engineBonus: typeof bonuses[i] === "number" ? bonuses[i] : undefined };
     });
     // Management level, from the "management" production bonus (2% per level).
     let mgmtPct = 0;
@@ -171,7 +185,7 @@
       for (const cand of cands) {
         try {
           const sim = await authed("employee.simulateWorkforce", { moves: cand.moves });
-          const s = W.simSummary(sim, d.pp);
+          const s = withEngine(W.simSummary(sim, d.pp), d, cand.moves);
           if (s) state.sims.list.push({ cand, ...s });
         } catch (e) {
           if (e && e.auth) throw e;
@@ -189,16 +203,22 @@
         if (score(s) <= 0.05) continue;
         const ids = s.cand.moves.map((m) => m.employeeId);
         if (ids.some((id) => used.has(id))) continue;
-        const slot = s.cand.moves.length === 1 ? s.cand.moves[0].companyId : null;
-        if (slot && !(freeLeft.get(slot) > 0)) continue;
-        if (slot) freeLeft.set(slot, freeLeft.get(slot) - 1);
+        // Net headcount change per company (a swap nets to 0; moving coworkers out fills spots elsewhere).
+        const net = new Map();
+        for (const p of s.cand.people) {
+          net.set(p.to.id, (net.get(p.to.id) || 0) + 1);
+          net.set(p.from.id, (net.get(p.from.id) || 0) - 1);
+        }
+        if ([...net].some(([id, n]) => n > 0 && !(freeLeft.get(id) >= n))) continue;
+        for (const [id, n] of net) freeLeft.set(id, (freeLeft.get(id) || 0) - n);
         ids.forEach((id) => used.add(id));
         plan.push(s);
       }
       if (plan.length > 1) {
         try {
-          const sim = await authed("employee.simulateWorkforce", { moves: plan.flatMap((s) => s.cand.moves) });
-          const s = W.simSummary(sim, d.pp);
+          const moves = plan.flatMap((s) => s.cand.moves);
+          const sim = await authed("employee.simulateWorkforce", { moves });
+          const s = withEngine(W.simSummary(sim, d.pp), d, moves);
           if (s) state.sims.combined = { plan, ...s };
         } catch (_) {}
       }
@@ -210,6 +230,14 @@
     }
   }
   const score = (s) => (s.maxed ? s.maxed.diff : s.nowDay);
+  // The simulator's production leaves the automated engine out, so a move that makes (or stops) a
+  // Talks to Machines employee working alone gets the engine's change added here.
+  function withEngine(s, d, moves) {
+    if (!s) return s;
+    const engineDay = W.engineDeltaDay(d.companies, moves, d.pp);
+    if (!engineDay) return s;
+    return { ...s, engineDay, nowDay: s.nowDay + engineDay, maxed: s.maxed ? { ...s.maxed, diff: s.maxed.diff + engineDay } : null };
+  }
 
   const INLINE_CSS = `
     /* A fixed-width column at the end of the row, so the game's own trait/tool icons stay aligned
@@ -585,7 +613,7 @@
   }
   function moveCardHTML(s) {
     const desc = s.cand.people.map((p) => `${who(p.e)} <span class="wf-muted">${coLink(p.from)} →</span> ${coLink(p.to)}`).join(" <span class='wf-muted'>and</span> ");
-    const kind = s.cand.moves.length > 1 ? "Swap" : "Move";
+    const kind = s.cand.kind || (s.cand.moves.length > 1 ? "Swap" : "Move");
     return `<div class="wf-card"><div class="wf-line"><span>${kind} ${desc}</span><span class="wf-spacer"></span>
       <span class="${s.nowDay >= 0 ? "wf-pos" : "wf-neg"}">${signed(s.nowDay)}/day now</span>
       ${s.maxed ? `<span class="${s.maxed.diff >= 0 ? "wf-pos" : "wf-neg"}">${signed(s.maxed.diff)}/day after ${s.maxed.days} days</span>` : ""}</div>
@@ -704,7 +732,7 @@
     const ws = r.warnings.filter((w) => w.level !== "info" && !GAME_SHOWS.has(w.code)).sort((x, y) => LEVEL_ORDER[x.level] - LEVEL_ORDER[y.level]);
     const top = ws.filter((w) => w.code !== "retire").slice(0, 2);
     const short = { loss: "Loses money", quit: "May quit", "quit-soon": "Unhappy", "tool-broken": "Tool broken", "tool-worn": "Tool worn",
-      "improviser-tool": "Remove tool", loner: "Work alone", sociable: "Lonely", anchor: "Unhappy" };
+      "improviser-tool": "Remove tool", loner: "Work alone", machines: "Work alone", sociable: "Lonely", anchor: "Unhappy" };
     for (const w of top) out.push(`<span class="${w.level}" title="${esc(w.text)}">${esc(short[w.code] || w.code)}</span>`);
     if (tool) {
       const s = tool.step, together = tool.plan.steps.length > 1 ? ` — ${signed(tool.plan.gainDay)}/day for the whole swap` : "";

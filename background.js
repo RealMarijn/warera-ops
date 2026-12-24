@@ -9,22 +9,74 @@ const API_HOSTS = ["api2", "api3", "api4", "api5", "api6"].map(
   (h) => `https://${h}.warera.io/trpc`
 );
 
-async function callApi(endpoint, params) {
+// ── Rate limit ──
+// WarEra's API allows 100 requests per 60 s (response headers: ratelimit-policy "100;w=60",
+// ratelimit-remaining, ratelimit-reset), and api2…api6 share ONE counter (confirmed: remaining kept
+// counting down across hosts). That budget is shared with the game itself — every request we make
+// is one the game can't, and once it's used up the player's own hits and page loads get 429s too.
+// A tRPC batch of N calls counts as a single request, so heavy features batch.
+// So: never retry a 429 (or any other 4xx) on the next host — that only burns 4 more requests on
+// the same counter — and after a 429 send nothing until the window resets.
+const apiStats = { log: [], remaining: null, limit: null, resetAt: 0, blockedUntil: 0, last429At: 0 };
+const API_STATS_WINDOW_MS = 60_000;
+
+function noteApiResponse(res) {
+  const num = (h) => { const v = Number(res.headers.get(h)); return Number.isFinite(v) && res.headers.get(h) !== null ? v : null; };
+  const remaining = num("ratelimit-remaining"), limit = num("ratelimit-limit"), reset = num("ratelimit-reset");
+  if (remaining !== null) apiStats.remaining = remaining;
+  if (limit !== null) apiStats.limit = limit;
+  if (reset !== null) apiStats.resetAt = Date.now() + reset * 1000;
+  if (res.status === 429) {
+    const retry = num("retry-after");
+    const waitS = retry !== null ? retry : reset !== null ? reset : 30;
+    apiStats.blockedUntil = Date.now() + Math.max(5, waitS) * 1000;
+    apiStats.last429At = Date.now();
+  }
+}
+
+async function apiRequest(pathAndQuery, body, label) {
+  const left = apiStats.blockedUntil - Date.now();
+  if (left > 0) throw new Error(`HTTP 429 (rate limited — paused ${Math.ceil(left / 1000)}s)`);
+  const now = Date.now();
+  apiStats.log.push({ at: now, label });
+  while (apiStats.log.length && now - apiStats.log[0].at > API_STATS_WINDOW_MS) apiStats.log.shift();
   let lastError;
   for (const base of API_HOSTS) {
+    let res;
     try {
-      const res = await fetch(`${base}/${endpoint}`, {
+      res = await fetch(`${base}/${pathAndQuery}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(params),
+        body: JSON.stringify(body),
       });
-      if (!res.ok) throw new Error(`HTTP ${res.status} from ${base}`);
-      return await res.json();
     } catch (err) {
-      lastError = err;
+      lastError = err; // network failure: this host may be down — try the next one
+      continue;
     }
+    noteApiResponse(res);
+    if (res.ok) return await res.json();
+    lastError = new Error(`HTTP ${res.status} from ${base}`);
+    if (res.status < 500) throw lastError; // 429/4xx: the same on every host (shared limit, same input)
   }
   throw lastError ?? new Error("All API hosts failed");
+}
+
+function apiStatsSummary() {
+  const now = Date.now();
+  const recent = apiStats.log.filter((x) => now - x.at <= API_STATS_WINDOW_MS);
+  const byLabel = {};
+  for (const x of recent) byLabel[x.label] = (byLabel[x.label] || 0) + 1;
+  const top = Object.entries(byLabel).sort((a, b) => b[1] - a[1]).slice(0, 4);
+  return {
+    lastMinute: recent.length, top,
+    remaining: apiStats.resetAt > now ? apiStats.remaining : null, limit: apiStats.limit,
+    blockedFor: Math.max(0, Math.ceil((apiStats.blockedUntil - now) / 1000)),
+    last429Ago: apiStats.last429At ? Math.round((now - apiStats.last429At) / 1000) : null,
+  };
+}
+
+async function callApi(endpoint, params) {
+  return apiRequest(endpoint, params, endpoint);
 }
 
 // tRPC request batching: many procedure calls in ONE HTTP request (the same mechanism WarEra's own
@@ -35,21 +87,7 @@ async function callApiBatch(calls) {
   const procs = calls.map((c) => c.endpoint).join(",");
   const body = {};
   calls.forEach((c, i) => { body[i] = c.params || {}; });
-  let lastError;
-  for (const base of API_HOSTS) {
-    try {
-      const res = await fetch(`${base}/${procs}?batch=1`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status} from ${base}`);
-      return await res.json();
-    } catch (err) {
-      lastError = err;
-    }
-  }
-  throw lastError ?? new Error("All API hosts failed");
+  return apiRequest(`${procs}?batch=1`, body, `${calls[0] ? calls[0].endpoint : "batch"} ×${calls.length}`);
 }
 
 // Generic passthrough so any feature can call any tRPC endpoint without background.js
@@ -60,6 +98,9 @@ browser.runtime.onMessage.addListener((message, sender) => {
   }
   if (message?.type === "WARERA_OPS_FETCH_BATCH") {
     return callApiBatch(message.calls);
+  }
+  if (message?.type === "WARERA_OPS_API_STATS") {
+    return Promise.resolve(apiStatsSummary());
   }
   if (message?.type === "WARERA_OPS_AUTHED_FETCH") {
     return authedFetch(message.path, { method: message.method, body: message.body });

@@ -883,20 +883,44 @@
     ensurePanel();
     refreshChips();
     nextRefreshAt = Date.now() + REFRESH_MS;
-    refreshTimer = setInterval(() => { nextRefreshAt = Date.now() + REFRESH_MS; scan(true); }, REFRESH_MS);
+    refreshTimer = setInterval(() => {
+      nextRefreshAt = Date.now() + REFRESH_MS;
+      if (worthPolling()) scan(true); else staleSince = staleSince || Date.now();
+    }, REFRESH_MS);
     countdownTimer = setInterval(updateCountdown, 1000);
     updateCountdown();
     // The frequent 20s re-check only re-asks battles you're ACTUALLY fighting in (own position
     // >= 1) — those are the only ones whose "You" damage moves. The full sweep across every row
     // still happens once per 2-min scan cycle. Round progress for the listed battles refreshes here too.
+    // With the window closed (auto-switch only), all that matters is the battle you're on.
     ownPollTimer = setInterval(() => {
-      if (!lastRows.length) return;
-      const fought = lastRows.filter((r) => { const o = ownByKey[rowKey(r)]; return o && o.position >= 1; });
+      if (!lastRows.length || !worthPolling()) return;
+      const cur = tabShown ? null : currentBattleId();
+      const fought = lastRows.filter((r) => { const o = ownByKey[rowKey(r)]; return o && o.position >= 1 && (!cur || r.id === cur); });
       if (fought.length) ensureOwnPositions(fought);
       if (tabShown) refreshLive(lastRows);
     }, OWN_POSITION_REFRESH_MS);
     scan();
   }
+
+  // Every request here also uses the game's own rate-limit budget (100/min, shared with the game),
+  // so only poll when someone can use the result: the tab is on screen, or auto-switch is on AND
+  // you're on a battle page (the only place it can act) — and never while the browser tab itself is
+  // in the background. Coming back after a pause triggers one catch-up scan.
+  let staleSince = 0;
+  function worthPolling() {
+    if (document.hidden) return false;
+    return tabShown || (autoSwitch && !!currentBattleId());
+  }
+  function catchUp() {
+    if (!staleSince || !eff() || !worthPolling()) return;
+    staleSince = 0;
+    nextRefreshAt = Date.now() + REFRESH_MS;
+    scan(true);
+  }
+  document.addEventListener("visibilitychange", catchUp);
+  let lastPathSeen = location.pathname;
+  setInterval(() => { if (location.pathname !== lastPathSeen) { lastPathSeen = location.pathname; catchUp(); } }, 1000);
 
   window.addEventListener("message", onOwnMessage);
   browser.storage.onChanged.addListener((changes, areaName) => {
@@ -955,7 +979,7 @@
       tabShown = false;
       ownByKey = {}; latestReqByKey = {}; lastRows = [];
     },
-    onShow() { tabShown = true; schedulePolling(); if (lastRows.length) refreshLive(lastRows); },
+    onShow() { tabShown = true; schedulePolling(); catchUp(); if (lastRows.length) refreshLive(lastRows); },
     onHide() { tabShown = false; schedulePolling(); },
   });
 })();

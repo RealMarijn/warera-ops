@@ -243,6 +243,20 @@
       }
       .ops-embedded h1, .ops-embedded .sub, .ops-embedded .hint { display: none; }
 
+      /* The heading (with its version) is hidden in the Settings tab, so show the version at the
+         bottom there instead. */
+      .api-use { margin-top: 10px; font-size: 10.5px; color: var(--faint); line-height: 1.4; }
+      .api-use:empty { display: none; }
+      .api-use.warn { color: #f0c06a; }
+      .version-foot { display: none; }
+      .ops-embedded .version-foot {
+        display: block;
+        margin-top: 12px;
+        font-size: 10.5px;
+        color: var(--faint);
+        font-variant-numeric: tabular-nums;
+      }
+
     </style>
   </head>
   <body>
@@ -553,6 +567,8 @@
         </div>
         <div class="auth-note" id="auth-note"></div>
       </div>
+      <div class="api-use" id="api-use"></div>
+      <div class="version-foot" id="ops-version-foot"></div>
     </div>
     <script src="browser-polyfill.js"></script>
     <script src="menu.js"></script>

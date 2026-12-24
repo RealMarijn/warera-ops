@@ -172,7 +172,11 @@
 
     const alone = coworkers.length === 0;
     if (!alone && hasTrait(e, "loner")) add("warn", "loner", "Loner: +100% production and +5 happiness when working alone.");
-    if (!alone && hasTrait(e, "talksToMachines")) add("info", "machines", "Talks to Machines doubles the automated engine only when working alone.");
+    if (!alone && hasTrait(e, "talksToMachines")) {
+      const x = engineExtraDay(ctx.company, ctx.pp);
+      if (x >= 0.5) add("warn", "machines", `Talks to Machines: if they worked here alone, the automated engine (level ${num(ctx.company.engineLevel)}) would make double — about +${x.toFixed(2)}/day. See the Employee tab for a move.`);
+      else add("info", "machines", "Talks to Machines doubles the company's automated engine, but only when they work alone.");
+    }
     if (alone && hasTrait(e, "sociable")) add("warn", "sociable", "Sociable: −10 happiness while working alone, +25% per coworker.");
     if (alone && hasTrait(e, "luckyCharm")) add("info", "charm", "Lucky Charm only helps coworkers — they work alone.");
     if (alone && hasTrait(e, "trainer")) add("info", "trainer", "Trainer gives coworkers extra training sessions — they work alone.");
@@ -330,6 +334,48 @@
     if (hasTrait(e, "creatureOfHabit") && !to.disabled) oneOff += pts * 0.3 * 24 * ppFor(pp, toItem) * 3;
     return { gainDay: newProfit - nowProfit, oneOff, specFrom: specPercent(e, fromItem), specTo: specPercent(e, toItem) };
   }
+  // ── Talks to Machines: the automated engine ───────────────────────────────────────────────────
+  // Game rules (from its own code): a company's automated engine makes level × 24 production points a
+  // day (levels 1–7), times the company's engineMultiplier, plus the company's production bonus
+  // (company.getProductionBonus → total), and nothing while the company is switched off.
+  // engineMultiplier is 2 when the company's ONLY employee has Talks to Machines, else 1. The roster's
+  // and the simulator's production leave the engine out (employee output adds up to the company's
+  // total exactly), so the engine's change is added on top of both here.
+  // company.engineLevel / company.engineBonus are filled in by workforce.js (company.getById's
+  // activeUpgradeLevels.automatedEngine, company.getProductionBonus).
+  // Extra value per day the doubling is worth in this company (= one more copy of the engine).
+  function engineExtraDay(company, pp) {
+    if (!company || company.disabled) return 0;
+    const lvl = num(company.engineLevel);
+    if (!lvl) return 0;
+    const bonus = typeof company.engineBonus === "number" ? company.engineBonus : companyBonusOf(company);
+    return lvl * 24 * (1 + bonus / 100) * ppFor(pp, company.itemCode);
+  }
+  const machinesOn = (list) => list.length === 1 && hasTrait(list[0], "talksToMachines");
+  const machinesReason = (e, company, day) =>
+    `${String((e && e.name) || "They").split(" ")[0]} ends up working alone in ${company.name || "that company"}, so Talks to Machines doubles its automated engine (level ${num(company.engineLevel)}): about +${day.toFixed(2)}/day.`;
+  // Change in engine value per day if these moves ([{ employeeId, companyId }]) were all made.
+  function engineDeltaDay(companies, moves, pp) {
+    const home = new Map(), lists = new Map();
+    for (const c of companies) {
+      lists.set(String(c.id), c.employees.slice());
+      for (const e of c.employees) home.set(idOf(e), String(c.id));
+    }
+    for (const m of moves) {
+      const id = String(m.employeeId), from = lists.get(home.get(id)), to = lists.get(String(m.companyId));
+      if (!from || !to) continue;
+      const i = from.findIndex((e) => idOf(e) === id);
+      if (i < 0) continue;
+      to.push(from.splice(i, 1)[0]);
+    }
+    let d = 0;
+    for (const c of companies) {
+      const was = machinesOn(c.employees), now = machinesOn(lists.get(String(c.id)));
+      if (was !== now) d += (now ? 1 : -1) * engineExtraDay(c, pp);
+    }
+    return d;
+  }
+
   const isSocial = (e) => traitCodes(e).some((t) => SOCIAL_TRAITS.has(t));
   const firstName = (n) => String(n || "").split(" ")[0];
   // Candidate moves worth checking with the simulator, best first. Each: { moves: [{employeeId, companyId}],
@@ -344,13 +390,17 @@
           if (to === from) continue;
           if (free(to) > 0) {
             const est = moveEstimate(e, from, to, pp);
+            const moves = [{ employeeId: idOf(e), companyId: to.id }];
+            const engineDay = engineDeltaDay(companies, moves, pp);
             let reason = null;
             if (hasTrait(e, "loner") && from.employees.length > 1 && to.employees.length === 0) reason = "Loner works alone there";
-            if (hasTrait(e, "talksToMachines") && from.employees.length > 1 && to.employees.length === 0) reason = "Talks to Machines works alone there";
             if (hasTrait(e, "sociable") && from.employees.length === 1 && to.employees.length > 0) reason = "Sociable gets coworkers";
             const traitDriven = !!reason;
+            const left = from.employees.filter((x) => x !== e);
+            if (engineDay > 0 && machinesOn([e]) && to.employees.length === 0) reason = machinesReason(e, to, engineDay);
+            else if (engineDay > 0 && machinesOn(left)) reason = machinesReason(left[0], from, engineDay);
             if (from.disabled) reason = "Their company is switched off — here they'd produce (and get paid).";
-            cands.push({ moves: [{ employeeId: idOf(e), companyId: to.id }], people: [{ e, from, to }], estGainDay: est.gainDay, estOneOff: est.oneOff,
+            cands.push({ moves, people: [{ e, from, to }], estGainDay: est.gainDay + engineDay, estOneOff: est.oneOff, engineDay,
               reason, traitDriven, social: isSocial(e) || to.employees.some(isSocial) || from.employees.some((x) => x !== e && isSocial(x)) });
           }
         }
@@ -367,12 +417,46 @@
         for (const a of A.employees) for (const b of B.employees) {
           const ea = moveEstimate(a, A, B, pp), eb = moveEstimate(b, B, A, pp);
           const idle = idleSide === A ? a : idleSide === B ? b : null, parked = idleSide === A ? b : idleSide === B ? a : null;
-          cands.push({ moves: [{ employeeId: idOf(a), companyId: B.id }, { employeeId: idOf(b), companyId: A.id }],
-            people: [{ e: a, from: A, to: B }, { e: b, from: B, to: A }], estGainDay: ea.gainDay + eb.gainDay, estOneOff: ea.oneOff + eb.oneOff,
-            reason: idle ? `${firstName(idle.name)} is idle in a switched-off company and earns more than ${firstName(parked.name)}, who waits there instead (no wage while it's off).` : null,
+          const moves = [{ employeeId: idOf(a), companyId: B.id }, { employeeId: idOf(b), companyId: A.id }];
+          const engineDay = engineDeltaDay(companies, moves, pp);
+          // A swap keeps headcounts, so the engine only changes when a sole employee is swapped
+          // for one with (or without) Talks to Machines.
+          const solo = engineDay > 0 ? [[b, A], [a, B]].find(([x, c]) => c.employees.length === 1 && hasTrait(x, "talksToMachines")) : null;
+          cands.push({ moves,
+            people: [{ e: a, from: A, to: B }, { e: b, from: B, to: A }], estGainDay: ea.gainDay + eb.gainDay + engineDay, estOneOff: ea.oneOff + eb.oneOff, engineDay,
+            reason: [idle ? `${firstName(idle.name)} is idle in a switched-off company and earns more than ${firstName(parked.name)}, who waits there instead (no wage while it's off).` : "",
+              solo ? machinesReason(solo[0], solo[1], engineDay) : ""].filter(Boolean).join(" ") || null,
             traitDriven: false, social: isSocial(a) || isSocial(b) || A.employees.some(isSocial) || B.employees.some(isSocial) });
         }
       }
+    }
+    // Talks to Machines with 2+ coworkers: a single move never leaves them alone, so also try moving
+    // ALL their coworkers out at once, each to the free spot where they earn most.
+    for (const F of enabled) {
+      const t = F.employees.find((x) => hasTrait(x, "talksToMachines"));
+      const others = t ? F.employees.filter((x) => x !== t) : [];
+      if (others.length < 2 || !(engineExtraDay(F, pp) > 0)) continue;
+      const room = new Map(enabled.map((c) => [c, free(c)]));
+      const people = [];
+      let est = 0, oneOff = 0;
+      for (const e of others) {
+        let best = null;
+        for (const to of enabled) {
+          if (to === F || !(room.get(to) > 0)) continue;
+          const m = moveEstimate(e, F, to, pp);
+          if (!best || m.gainDay > best.m.gainDay) best = { to, m };
+        }
+        if (!best) break;
+        room.set(best.to, room.get(best.to) - 1);
+        people.push({ e, from: F, to: best.to });
+        est += best.m.gainDay; oneOff += best.m.oneOff;
+      }
+      if (people.length !== others.length) continue;
+      const moves = people.map((p) => ({ employeeId: idOf(p.e), companyId: p.to.id }));
+      const engineDay = engineDeltaDay(companies, moves, pp);
+      cands.push({ moves, people, kind: "Move", estGainDay: est + engineDay, estOneOff: oneOff, engineDay,
+        reason: machinesReason(t, F, engineDay), traitDriven: false,
+        social: people.some((p) => isSocial(p.e) || p.to.employees.some(isSocial)) || isSocial(t) });
     }
     // Keep: anything with a clear local gain, plus trait-driven moves (only the simulator can value those).
     const picked = cands
@@ -478,14 +562,17 @@
       for (const e of c.employees) {
         const p = employeeProfit(e, c, pp);
         if (p.idle) continue;
+        // Working alone with Talks to Machines: they also keep the automated engine doubled, which a
+        // replacement (most likely without the trait) wouldn't.
+        const profitDay = p.profitDay + (machinesOn(c.employees) ? engineExtraDay(c, pp) : 0);
         const days = workingDaysLeft(e);
         const support = traitCodes(e).filter((t) => SUPPORT_TRAITS.has(t));
         const left = trainingsLeft(e);
         let verdict = null;
-        if (p.profitDay < 0 && left === 0) verdict = "fire";
-        else if (days > 3 && p.profitDay < bench.profitDay * 0.6 && left === 0) verdict = "replace";
+        if (profitDay < 0 && left === 0) verdict = "fire";
+        else if (days > 3 && profitDay < bench.profitDay * 0.6 && left === 0) verdict = "replace";
         if (!verdict) continue;
-        out.push({ employee: e, company: c, profitDay: p.profitDay, benchDay: bench.profitDay, days, support, verdict });
+        out.push({ employee: e, company: c, profitDay, benchDay: bench.profitDay, days, support, verdict });
       }
     }
     return out.sort((a, b) => (a.profitDay - a.benchDay) - (b.profitDay - b.benchDay));
@@ -601,7 +688,7 @@
   WO.workforceCore = {
     C, TRAIT_NAMES, traitName, RARITY_NAMES, RARITY_BY_NAME, hasTrait, traitCodes, idOf, ppFor,
     prodPoints, bonusPercent, trainingsLeft, trainingsLeftToday, workingDaysLeft, employeeProfit, valuePerProdPointDay,
-    employeeWarnings, companyBonusOf, toolAdvice, moveEstimate, moveCandidates, simProfitDay, simSummary,
+    employeeWarnings, companyBonusOf, toolAdvice, moveEstimate, engineExtraDay, engineDeltaDay, moveCandidates, simProfitDay, simSummary,
     replacementBenchmark, fireAdvice, extractCandidates, rankCandidates, extractHand, rankHand, cardValue,
   };
 })(typeof window !== "undefined" ? window : globalThis);
