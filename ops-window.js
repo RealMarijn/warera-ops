@@ -25,7 +25,7 @@
   const K_TABS = "opsWindowTabs";
   const K_ACTIVE = "opsWindowActiveTab";
   const K_RECT = "opsWindowRect";
-  const DEFAULT_TABS = ["loot-sniper", "profit", "craft-advisor", "settings"];
+  const DEFAULT_TABS = ["loot-sniper", "profit", "craft-advisor", "workforce", "settings"];
   // Tab ids that were renamed: a stored layout using the old id gets the new one.
   const TAB_ALIASES = { "craft-calc": "craft-advisor" };
   const migrateTabs = (ids) => [...new Set(ids.map((id) => TAB_ALIASES[id] || id))];
@@ -99,7 +99,9 @@
     #${ROOT_ID} .ow-head { display: flex; align-items: stretch; flex: 0 0 auto; min-height: 36px;
       background: ${WIN_HEADER_BG}; border-bottom: ${PS.headerBorderBottom}; cursor: move; user-select: none; }
     #${ROOT_ID} .ow-logo { width: 18px; height: 18px; margin: 9px 6px 0 10px; flex: none; opacity: .9; }
-    #${ROOT_ID} .ow-tabs { display: flex; align-items: stretch; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+    #${ROOT_ID} .ow-tabs { display: flex; align-items: stretch; min-width: 0; overflow-x: auto; overflow-y: hidden;
+      scrollbar-width: none; touch-action: pan-x; overscroll-behavior-x: contain; }
+    #${ROOT_ID} .ow-tabs.ow-dragging, #${ROOT_ID} .ow-tabs.ow-dragging .ow-tab { cursor: grabbing; }
     #${ROOT_ID} .ow-tabs::-webkit-scrollbar { display: none; }
     #${ROOT_ID} .ow-tab { display: flex; align-items: center; gap: 6px; padding: 0 8px 0 12px; cursor: pointer;
       white-space: nowrap; font-weight: 600; font-size: 12px; opacity: .6; border-bottom: 2px solid transparent;
@@ -201,6 +203,7 @@
       if (menu && !menu.contains(e.target) && !e.target.closest("[data-plus]")) menu.remove();
     });
     makeDraggable();
+    makeTabsScrollable();
     makeResizable();
     makeSheetResizable();
     window.addEventListener("resize", () => { if (visible) applyRect(); updateLauncher(); });
@@ -364,6 +367,49 @@
     });
     window.addEventListener("mouseup", () => { if (dragging) { dragging = false; saveRect(); } });
   }
+  // More tabs than fit: the strip scrolls sideways — mouse wheel (vertical wheels too), click-and-drag
+  // with the mouse (a drag doesn't count as a click on the tab it started on), and finger swipes
+  // (native, touch-action: pan-x).
+  function makeTabsScrollable() {
+    const strip = root.querySelector("[data-tabs]");
+    strip.addEventListener("wheel", (e) => {
+      if (strip.scrollWidth <= strip.clientWidth) return;
+      const d = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+      if (!d) return;
+      strip.scrollLeft += e.deltaMode === 1 ? d * 16 : d;
+      e.preventDefault();
+    }, { passive: false });
+    let drag = null, suppressClick = false;
+    strip.addEventListener("pointerdown", (e) => {
+      if (e.pointerType !== "mouse" || e.button !== 0 || strip.scrollWidth <= strip.clientWidth) return;
+      drag = { x: e.clientX, left: strip.scrollLeft, moved: false, id: e.pointerId };
+    });
+    strip.addEventListener("pointermove", (e) => {
+      if (!drag || e.pointerId !== drag.id) return;
+      const dx = e.clientX - drag.x;
+      if (!drag.moved && Math.abs(dx) < 5) return;
+      if (!drag.moved) { drag.moved = true; strip.classList.add("ow-dragging"); try { strip.setPointerCapture(e.pointerId); } catch (_) {} }
+      strip.scrollLeft = drag.left - dx;
+    });
+    const end = () => {
+      if (!drag) return;
+      if (drag.moved) { suppressClick = true; setTimeout(() => { suppressClick = false; }, 0); }
+      strip.classList.remove("ow-dragging");
+      drag = null;
+    };
+    strip.addEventListener("pointerup", end);
+    strip.addEventListener("pointercancel", end);
+    // Capture phase, so the tab's own click handler never sees the click that ends a drag.
+    strip.addEventListener("click", (e) => { if (suppressClick) { e.stopPropagation(); e.preventDefault(); } }, true);
+  }
+  function scrollActiveTabIntoView() {
+    const strip = root && root.querySelector("[data-tabs]");
+    const tab = strip && strip.querySelector(".ow-tab.active");
+    if (!tab) return;
+    const l = tab.offsetLeft - strip.offsetLeft, r = l + tab.offsetWidth;
+    if (l < strip.scrollLeft) strip.scrollLeft = l - 8;
+    else if (r > strip.scrollLeft + strip.clientWidth) strip.scrollLeft = r - strip.clientWidth + 8;
+  }
   // Our own edge/corner handles rather than CSS `resize: both`: the native grip lives in the
   // bottom-right corner underneath the scrolling tab pane, so it couldn't be grabbed reliably.
   function makeResizable() {
@@ -485,6 +531,7 @@
         <span>${esc(registry.get(id).title)}</span>
         <span class="ow-tab-x" data-close-tab="${esc(id)}" title="Close tab (reopen with +)">&times;</span>
       </div>`).join("");
+    scrollActiveTabIntoView();
   }
 
   function safeCall(id, fn, ...args) {
