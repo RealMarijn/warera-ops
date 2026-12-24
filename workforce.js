@@ -182,11 +182,16 @@
       }
       state.sims.list.sort((a, b) => score(b) - score(a));
       // Combine the non-overlapping winners into one plan and check that too.
+      // Also respect free spots: a single move fills one; a swap keeps headcounts as they are.
       const used = new Set(), plan = [];
+      const freeLeft = new Map(d.companies.map((c) => [c.id, (Number(c.cap) || 3) - c.employees.length]));
       for (const s of state.sims.list) {
         if (score(s) <= 0.05) continue;
         const ids = s.cand.moves.map((m) => m.employeeId);
         if (ids.some((id) => used.has(id))) continue;
+        const slot = s.cand.moves.length === 1 ? s.cand.moves[0].companyId : null;
+        if (slot && !(freeLeft.get(slot) > 0)) continue;
+        if (slot) freeLeft.set(slot, freeLeft.get(slot) - 1);
         ids.forEach((id) => used.add(id));
         plan.push(s);
       }
@@ -488,7 +493,7 @@
     return c ? `<img class="wf-flag" src="https://media.warera.io/images/flags/${esc(c.code)}.svg?v=20" alt="" title="${esc(c.name)}">` : "";
   }
   const who = (e) => `${flagImg(e)}<span class="wf-name">${esc(e.name)}</span>`;
-  const coLink = (c) => `<a class="wf-co-link" href="/company/${esc(c.id)}" data-nav="/company/${esc(c.id)}">${esc(c.name)}</a>`;
+  const coLink = (c) => `<a class="wf-co-link" href="/company/${esc(c.id)}" data-nav="/company/${esc(c.id)}">${esc(c.name)}</a>${c.disabled ? ` <span class="wf-muted" title="This company is switched off">(off)</span>` : ""}`;
 
   function renderTab(root) {
     const d = state.data;

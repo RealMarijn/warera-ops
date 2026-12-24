@@ -323,13 +323,15 @@
     const newBonus = personal + cbTo + specPercent(e, toItem);
     const newValue = pts * (1 + newBonus / 100) * 24 * ppFor(pp, toItem);
     const wageDay = num(e.wage) * 24;
+    // A switched-off company produces nothing and pays no wages.
     const nowProfit = from.disabled ? 0 : nowValue - wageDay;
-    const newProfit = newValue - wageDay;
-    let oneOff = pts * (C.moveHappinessPenalty / 100) * 24 * ppFor(pp, toItem) * C.movePenaltyDays;
-    if (hasTrait(e, "creatureOfHabit")) oneOff += pts * 0.3 * 24 * ppFor(pp, toItem) * 3;
+    const newProfit = to.disabled ? 0 : newValue - wageDay;
+    let oneOff = to.disabled ? 0 : pts * (C.moveHappinessPenalty / 100) * 24 * ppFor(pp, toItem) * C.movePenaltyDays;
+    if (hasTrait(e, "creatureOfHabit") && !to.disabled) oneOff += pts * 0.3 * 24 * ppFor(pp, toItem) * 3;
     return { gainDay: newProfit - nowProfit, oneOff, specFrom: specPercent(e, fromItem), specTo: specPercent(e, toItem) };
   }
   const isSocial = (e) => traitCodes(e).some((t) => SOCIAL_TRAITS.has(t));
+  const firstName = (n) => String(n || "").split(" ")[0];
   // Candidate moves worth checking with the simulator, best first. Each: { moves: [{employeeId, companyId}],
   // label parts, estGainDay, estOneOff, reason }.
   function moveCandidates(companies, pp, limit = 10) {
@@ -346,35 +348,45 @@
             if (hasTrait(e, "loner") && from.employees.length > 1 && to.employees.length === 0) reason = "Loner works alone there";
             if (hasTrait(e, "talksToMachines") && from.employees.length > 1 && to.employees.length === 0) reason = "Talks to Machines works alone there";
             if (hasTrait(e, "sociable") && from.employees.length === 1 && to.employees.length > 0) reason = "Sociable gets coworkers";
-            if (from.disabled) reason = "Their company is disabled";
+            const traitDriven = !!reason;
+            if (from.disabled) reason = "Their company is switched off — here they'd produce (and get paid).";
             cands.push({ moves: [{ employeeId: idOf(e), companyId: to.id }], people: [{ e, from, to }], estGainDay: est.gainDay, estOneOff: est.oneOff,
-              reason, social: isSocial(e) || to.employees.some(isSocial) || from.employees.some((x) => x !== e && isSocial(x)) });
+              reason, traitDriven, social: isSocial(e) || to.employees.some(isSocial) || from.employees.some((x) => x !== e && isSocial(x)) });
           }
         }
       }
     }
-    // Swaps between two companies (both full or not — a swap never changes headcounts).
+    // Swaps between two companies (both full or not — a swap never changes headcounts). One of the two
+    // may be switched off: then an idle employee comes in to work and the other one waits there
+    // (no wage while the company is off) — worth it when the idle one earns more.
     for (let i = 0; i < companies.length; i++) {
       for (let j = i + 1; j < companies.length; j++) {
         const A = companies[i], B = companies[j];
-        if (A.disabled || B.disabled) continue;
+        if (A.disabled && B.disabled) continue;
+        const idleSide = A.disabled ? A : B.disabled ? B : null;
         for (const a of A.employees) for (const b of B.employees) {
           const ea = moveEstimate(a, A, B, pp), eb = moveEstimate(b, B, A, pp);
+          const idle = idleSide === A ? a : idleSide === B ? b : null, parked = idleSide === A ? b : idleSide === B ? a : null;
           cands.push({ moves: [{ employeeId: idOf(a), companyId: B.id }, { employeeId: idOf(b), companyId: A.id }],
             people: [{ e: a, from: A, to: B }, { e: b, from: B, to: A }], estGainDay: ea.gainDay + eb.gainDay, estOneOff: ea.oneOff + eb.oneOff,
-            reason: null, social: isSocial(a) || isSocial(b) || A.employees.some(isSocial) || B.employees.some(isSocial) });
+            reason: idle ? `${firstName(idle.name)} is idle in a switched-off company and earns more than ${firstName(parked.name)}, who waits there instead (no wage while it's off).` : null,
+            traitDriven: false, social: isSocial(a) || isSocial(b) || A.employees.some(isSocial) || B.employees.some(isSocial) });
         }
       }
     }
     // Keep: anything with a clear local gain, plus trait-driven moves (only the simulator can value those).
     const picked = cands
-      .filter((c) => c.reason || c.estGainDay > 0.05 || (c.social && c.estGainDay > -0.3))
-      .sort((a, b) => (b.reason ? 1 : 0) - (a.reason ? 1 : 0) || b.estGainDay - a.estGainDay);
+      .filter((c) => c.traitDriven || c.estGainDay > 0.05 || (c.social && c.estGainDay > -0.3))
+      .sort((a, b) => (b.traitDriven ? 1 : 0) - (a.traitDriven ? 1 : 0) || b.estGainDay - a.estGainDay);
     // Don't spend simulator calls on near-duplicates: at most 2 candidates per employee.
-    const perEmp = new Map(), out = [];
+    // Likewise at most 2 single moves into the same company — they compete for the same free spot.
+    const perEmp = new Map(), perSlot = new Map(), out = [];
     for (const c of picked) {
       const ids = c.moves.map((m) => m.employeeId);
       if (ids.some((id) => (perEmp.get(id) || 0) >= 2)) continue;
+      const slot = c.moves.length === 1 ? c.moves[0].companyId : null;
+      if (slot && (perSlot.get(slot) || 0) >= 2) continue;
+      if (slot) perSlot.set(slot, (perSlot.get(slot) || 0) + 1);
       ids.forEach((id) => perEmp.set(id, (perEmp.get(id) || 0) + 1));
       out.push(c);
       if (out.length >= limit) break;
