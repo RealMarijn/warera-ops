@@ -346,9 +346,13 @@
     const statText = statLine ? statLine.textContent.trim() : "";
     const code = CARD_CODES[name.toLowerCase()] || null;
     const card2 = { card: code, delta: delta != null ? delta : undefined };
-    const words = statText.toLowerCase().split(/\s+to\s+/);
+    // The card's own odds, e.g. Long shot's "34% chance" — read it rather than guess it.
+    const chanceM = card.textContent.replace(/\s+/g, " ").match(/(\d+(?:\.\d+)?)\s*%\s*chance/i);
+    if (chanceM) card2.chance = parseFloat(chanceM[1]) / 100;
+    const words = statText.toLowerCase().replace(/\d+(?:\.\d+)?\s*%\s*chance/, "").trim().split(/\s+to\s+/);
     if (words.length === 2) { card2.from = STAT_WORDS[words[0]]; card2.to = STAT_WORDS[words[1]]; card2.stat = card2.to; }
     else if (STAT_WORDS[words[0]]) card2.stat = STAT_WORDS[words[0]];
+    else if (STAT_WORDS[words[0].split(/\s+/)[0]]) card2.stat = STAT_WORDS[words[0].split(/\s+/)[0]];
     if (code === "negotiation" && delta != null) card2.drop = delta < 1 ? delta : delta / 100;
     if (name.toLowerCase() === "two new habits") card2.pair = true;
     const traitEl = card.querySelector('[role="img"][aria-label]');
@@ -370,8 +374,8 @@
         // The game's own per-day figure for this card (traits included) × days until retirement.
         total = r.perDay * days;
         why = `${signed(r.perDay)}/day (the game's figure) × ${days} days`;
-        if (r.card.card === "longShot" && emp.e) {
-          const chance = Math.min(0.4, 0.3 + 0.01 * ((emp.e.base && emp.e.base.luck) || 0));
+        if (r.card.card === "longShot" && (r.card.chance != null || emp.e)) {
+          const chance = r.card.chance != null ? r.card.chance : Math.min(0.4, 0.3 + 0.01 * ((emp.e.base && emp.e.base.luck) || 0));
           total *= chance; why += ` × ${Math.round(chance * 100)}% chance`;
         }
         if (r.card.card === "cram" && emp.e && pp) {

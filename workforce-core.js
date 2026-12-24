@@ -547,8 +547,10 @@
       case "drill": return { value: statTotal(stat, delta), why: `+${delta} ${stat || "stat"}` };
       case "cram": return { value: statTotal(stat, 3) - sessionValue, why: `+3 ${stat || "stat"}, costs one future session` };
       case "longShot": {
-        const chance = Math.min(0.4, 0.3 + 0.01 * num(e.base && e.base.luck));
-        return { value: chance * statTotal(stat, 3), why: `${Math.round(chance * 100)}% chance of +3 ${stat || "stat"}` };
+        // The card prints its own odds (read by workforce.js); otherwise ~30% + 1% per luck point, max 40%.
+        const chance = typeof card.chance === "number" ? card.chance : Math.min(0.4, 0.3 + 0.01 * num(e.base && e.base.luck));
+        const gain = card.delta != null ? delta : 3;
+        return { value: chance * statTotal(stat, gain), why: `${Math.round(chance * 100)}% chance of +${gain} ${stat || "stat"}` };
       }
       case "healthKick": return { value: Math.max(0, employeeProfit(e, company, pp).profitDay), why: "1 more working day before retirement" };
       case "retrain": {
