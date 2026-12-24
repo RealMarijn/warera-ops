@@ -31,6 +31,8 @@ function initSettings(root) {
     { el: root.getElementById("toggle-country-dmg"), key: "wdlCountryEnabled", defaultOn: false },
     { el: root.getElementById("toggle-spendable-regen"), key: "spendableRegenEnabled", defaultOn: true },
     { el: root.getElementById("toggle-launcher"), key: "opsLauncherEnabled", defaultOn: true },
+    // Badges + summary bar on the Companies page (workforce.js). The Workforce tab itself is always there.
+    { el: root.getElementById("toggle-workforce-inline"), key: "workforceInlineEnabled", defaultOn: true },
     // Off by default — a bigger visual change to the map than the others, opt-in.
     { el: root.getElementById("toggle-core-colors"), key: "coreColorsEnabled", defaultOn: false },
     // Off by default, same reasoning — also mutually exclusive with coreColorsEnabled above (see
