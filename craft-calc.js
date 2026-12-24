@@ -40,6 +40,15 @@
 
   // Rarity tier (1-6) → recipe [scraps, steel]. Read off the in-game CRAFT panel.
   const RECIPE = { 1: [6, 1], 2: [18, 2], 3: [54, 4], 4: [162, 8], 5: [486, 16], 6: [1458, 32] };
+  // Cases as a scrap source (planner option). A plain Case (case1) drops one item of these rarities
+  // (the game's case tooltip, "Drop chances"); scrapping an item gives its craft scrap cost (RECIPE).
+  // Only common, uncommon and rare drops count — people sell epic, legendary and mythic ones rather
+  // than scrap them — so the average is a bit below the full 0.62×6 + 0.30×18 + 0.071×54 + ….
+  const CASE_DROP = { 1: 0.62, 2: 0.30, 3: 0.071, 4: 0.0085, 5: 0.0004, 6: 0.0001 };
+  const CASE_SCRAP_MAX_TIER = 3;
+  const SCRAPS_PER_CASE = [1, 2, 3].filter((t) => t <= CASE_SCRAP_MAX_TIER)
+    .reduce((a, t) => a + CASE_DROP[t] * RECIPE[t][0], 0); // ≈ 12.95
+  const CASE_SOLD_CHANCE = CASE_DROP[4] + CASE_DROP[5] + CASE_DROP[6]; // ≈ 0.9%: the epic+ drops left out
   const RARITIES = [
     { tier: 6, name: "Mythic", color: "#d3453b" },
     { tier: 5, name: "Legendary", color: "#d4a92a" },
@@ -96,7 +105,7 @@
   }
 
   async function resourcePrices() {
-    const input = encodeURIComponent(JSON.stringify({ 0: { itemCodes: ["scraps", "steel"] } }));
+    const input = encodeURIComponent(JSON.stringify({ 0: { itemCodes: ["scraps", "steel", "case1"] } }));
     let lastErr;
     for (const host of API_HOSTS) {
       try {
@@ -110,7 +119,7 @@
         };
         const scrap = cheapest(d.scraps), steel = cheapest(d.steel);
         if (scrap == null || steel == null) throw new Error("no resource sell orders");
-        return { scrap, steel };
+        return { scrap, steel, casePrice: cheapest(d.case1) }; // casePrice may be null (no listings)
       } catch (e) { lastErr = e; }
     }
     throw lastErr ?? new Error("all hosts failed");
@@ -182,13 +191,32 @@
     const raw = await browser.runtime.sendMessage({ type: "WARERA_OPS_FETCH", endpoint, params });
     return raw && raw.result ? raw.result.data : raw;
   }
-  // { scraps, steel, gold } of the logged-in player, or null (not logged in to WarEra / failed).
+  // How many of an item code the inventory holds. Basic resources sit in items.basics as
+  // { code: count }; other stackables may be grouped differently, so this looks for the code as a key
+  // with a count, or as { code, quantity } entries, anywhere under items (a few levels deep).
+  function countInInventory(items, code) {
+    let found = 0;
+    const walk = (o, depth) => {
+      if (!o || typeof o !== "object" || depth > 4) return;
+      if (Array.isArray(o)) { for (const x of o) walk(x, depth + 1); return; }
+      if (o.code === code && typeof o.quantity === "number") { found += o.quantity; return; }
+      for (const [k, v] of Object.entries(o)) {
+        if (k === code && typeof v === "number") found += v;
+        else if (k === code && v && typeof v.quantity === "number") found += v.quantity;
+        else if (v && typeof v === "object") walk(v, depth + 1);
+      }
+    };
+    walk(items, 0);
+    return found;
+  }
+  // { scraps, steel, cases, gold } of the logged-in player, or null (not logged in to WarEra / failed).
   async function myStock() {
     try {
       const inv = await wareraAuthed("inventory.getById", {});
       const basics = (inv && inv.items && inv.items.basics) || {};
       if (!inv || typeof inv !== "object") return null;
-      return { scraps: Number(basics.scraps) || 0, steel: Number(basics.steel) || 0, gold: Number(inv.money) || 0 };
+      return { scraps: Number(basics.scraps) || 0, steel: Number(basics.steel) || 0,
+        cases: countInInventory(inv.items, "case1"), gold: Number(inv.money) || 0 };
     } catch (_) { return null; }
   }
   // Your country's market tax in percent, or null when unknown.
@@ -271,12 +299,16 @@
   }
 
   const SIM_TRIALS = 4000, SIM_MAX_CRAFTS = 300; // above that, a normal approximation is exact enough
-  // inp: { row, budget, scrapPrice, steelPrice, haveScraps, haveSteel, taxPct }
+  // inp: { row, budget, scrapPrice, steelPrice, haveScraps, haveSteel, taxPct, cases, useCases }
+  // With useCases, every case counts as SCRAPS_PER_CASE more scraps (on average), used after the
+  // scraps you already have and before buying any.
   function planRun(inp, quantiles) {
     const { row } = inp;
     const tax = 1 + Math.max(0, inp.taxPct || 0) / 100;
+    const caseScraps = inp.useCases ? Math.max(0, inp.cases || 0) * SCRAPS_PER_CASE : 0;
+    const haveAll = inp.haveScraps + caseScraps;
     const buyCost = (n) =>
-      Math.max(0, n * row.scraps - inp.haveScraps) * inp.scrapPrice * tax +
+      Math.max(0, n * row.scraps - haveAll) * inp.scrapPrice * tax +
       Math.max(0, n * row.steel - inp.haveSteel) * inp.steelPrice * tax;
     // Most crafts the budget allows (cost is non-decreasing in n → binary search).
     let lo = 0, hi = 1;
@@ -284,12 +316,16 @@
     while (hi - lo > 1) { const mid = (lo + hi) >> 1; if (buyCost(mid) <= inp.budget + 1e-9) lo = mid; else hi = mid; }
     const n = lo;
     const needScraps = n * row.scraps, needSteel = n * row.steel;
-    const buyScraps = Math.max(0, needScraps - inp.haveScraps), buySteel = Math.max(0, needSteel - inp.haveSteel);
+    const buyScraps = Math.max(0, Math.ceil(needScraps - haveAll - 1e-9)), buySteel = Math.max(0, needSteel - inp.haveSteel);
+    const fromOwn = Math.min(needScraps, inp.haveScraps);
+    const fromCases = Math.min(needScraps - fromOwn, caseScraps);
+    const casesUsed = fromCases > 0 ? Math.min(inp.cases, Math.ceil(fromCases / SCRAPS_PER_CASE - 1e-9)) : 0;
     const cost = buyCost(n);
-    // Materials at what they're worth: bought ones at what you pay (incl. tax), your own at market price.
-    const ownUsedValue = Math.min(needScraps, inp.haveScraps) * inp.scrapPrice + Math.min(needSteel, inp.haveSteel) * inp.steelPrice;
+    // Materials at what they're worth: bought ones at what you pay (incl. tax), your own at market
+    // price — scraps from cases too (that's what they'd cost to buy).
+    const ownUsedValue = (fromOwn + fromCases) * inp.scrapPrice + Math.min(needSteel, inp.haveSteel) * inp.steelPrice;
     const materials = cost + ownUsedValue;
-    const out = { n, needScraps, needSteel, buyScraps, buySteel, cost, left: inp.budget - cost, materials };
+    const out = { n, needScraps, needSteel, buyScraps, buySteel, cost, left: inp.budget - cost, materials, casesUsed, caseScrapsUsed: fromCases };
     if (!n) return out;
 
     let p10, p50, p90, pProfit, saleMedian;
@@ -428,6 +464,10 @@
       .wops-cc .cc-fields input.cc-auto{border-color:rgba(70,201,139,.35);}
       .wops-cc .cc-fields small{font-size:10px;color:#6b6f7a;min-height:12px;}
       .wops-cc .cc-fields small a{color:#8fb4ff;cursor:pointer;text-decoration:none;}
+      .wops-cc .cc-fields label.cc-check{grid-column:1/-1;flex-direction:row;align-items:flex-start;gap:8px;color:#c9ccd3;font-size:12px;cursor:pointer;}
+      .wops-cc .cc-fields label.cc-check input{width:auto;margin:2px 0 0;padding:0;flex:none;accent-color:#46c98b;}
+      .wops-cc .cc-fields label.cc-check span{display:flex;flex-direction:column;gap:2px;}
+      .wops-cc .cc-fields label.cc-check small{line-height:1.35;}
       .wops-cc .cc-plan-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:10.5px;color:#6b6f7a;margin-bottom:8px;}
       .wops-cc .cc-tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.08);border-radius:9px;padding:10px 12px;}
       .wops-cc .cc-tile-k{font-size:10px;letter-spacing:.05em;text-transform:uppercase;color:#9aa0a6;}
@@ -469,6 +509,11 @@
           <label>Scraps you have<input data-f="haveScraps" inputmode="numeric"><small></small></label>
           <label>Steel you have<input data-f="haveSteel" inputmode="numeric"><small></small></label>
           <label>Market tax %<input data-f="taxPct" inputmode="decimal"><small>you pay it when buying</small></label>
+          <label>Cases you have<input data-f="haveCases" inputmode="numeric"><small>plain Cases</small></label>
+          <label class="cc-check"><input type="checkbox" data-f="useCases"><span>Also open my cases and scrap the drops
+            <small>≈${SCRAPS_PER_CASE.toFixed(2)} scraps per case on average: the common, uncommon and rare drops scrapped
+              (6 / 18 / 54 scraps each). Epic, legendary and mythic drops (${(CASE_SOLD_CHANCE * 100).toFixed(1)}% of cases)
+              are left out — you'd sell those.</small></span></label>
         </div>
         <div class="cc-plan-bar"><button type="button" class="cc-btn" data-plan-reset>Use game values</button><span data-plan-status></span></div>
         <div data-plan-out></div>
@@ -483,7 +528,7 @@
 
     // ── planner state ──
     const PLAN_KEY = "craftPlan"; // { budget, rarity }
-    const AUTO_FIELDS = ["scrapPrice", "steelPrice", "haveScraps", "haveSteel", "taxPct"];
+    const AUTO_FIELDS = ["scrapPrice", "steelPrice", "haveScraps", "haveSteel", "taxPct", "haveCases"];
     const field = (k) => root.querySelector(`[data-f="${k}"]`);
     const planOut = root.querySelector("[data-plan-out]");
     const planStatus = root.querySelector("[data-plan-status]");
@@ -501,7 +546,7 @@
     }
     function fillAuto() {
       if (lastData) { setAuto("scrapPrice", lastData.res.scrap); setAuto("steelPrice", lastData.res.steel); }
-      if (game.stock) { setAuto("haveScraps", game.stock.scraps); setAuto("haveSteel", game.stock.steel); }
+      if (game.stock) { setAuto("haveScraps", game.stock.scraps); setAuto("haveSteel", game.stock.steel); setAuto("haveCases", game.stock.cases); }
       setAuto("taxPct", game.tax == null ? (game.loaded ? 0 : null) : game.tax);
       goldHint.innerHTML = game.stock ? `you have ${money(game.stock.gold)} · <a data-max>use all</a>` : "";
     }
@@ -527,12 +572,14 @@
       const inp = {
         row, budget: num("budget"), scrapPrice: num("scrapPrice"), steelPrice: num("steelPrice"),
         haveScraps: num("haveScraps"), haveSteel: num("haveSteel"), taxPct: num("taxPct"),
+        cases: Math.floor(num("haveCases")), useCases: field("useCases").checked,
       };
       const q = lastData.quantiles || {};
       const plan = planRun(inp, q);
       const rarityName = row.name.toLowerCase();
+      const caseScrapsAll = inp.useCases ? inp.cases * SCRAPS_PER_CASE : 0;
       if (!plan.n) {
-        const need1 = Math.max(0, row.scraps - inp.haveScraps) * inp.scrapPrice * (1 + inp.taxPct / 100) +
+        const need1 = Math.max(0, row.scraps - inp.haveScraps - caseScrapsAll) * inp.scrapPrice * (1 + inp.taxPct / 100) +
           Math.max(0, row.steel - inp.haveSteel) * inp.steelPrice * (1 + inp.taxPct / 100);
         planOut.innerHTML = `<div class="cc-tiles"><div><div class="cc-tile-k">You can craft</div><div class="cc-tile-v">0</div>
           <div class="cc-tile-s">one ${esc(rarityName)} needs ${row.scraps} scraps + ${row.steel} steel — ${money(need1)} gold with what you have</div></div></div>`;
@@ -548,6 +595,18 @@
         warn.push(`Only ${int(steelListed)} steel is listed at ${money(inp.steelPrice)} or less right now — the rest will cost more.`);
       const buyTxt = plan.buyScraps || plan.buySteel
         ? `${int(plan.buyScraps)} scraps · ${int(plan.buySteel)} steel` : "nothing";
+      // Opening cases: how many, what that's worth in scraps vs. just selling them.
+      let caseNote = "";
+      if (inp.useCases && plan.casesUsed > 0) {
+        const casePrice = lastData.res && lastData.res.casePrice;
+        const scrapWorth = SCRAPS_PER_CASE * inp.scrapPrice;
+        caseNote = `<div class="cc-note">Open ${int(plan.casesUsed)} of your ${int(inp.cases)} cases for about ${int(plan.caseScrapsUsed)} scraps
+          (an average — the real number varies). One case ≈ ${SCRAPS_PER_CASE.toFixed(2)} scraps ≈ ${money(scrapWorth)} at the scrap price${
+          typeof casePrice === "number" ? `; a case sells for ${money(casePrice)}${casePrice > scrapWorth ? " — selling them and buying scraps would get you more" : ""}` : ""}.
+          Epic, legendary and mythic drops (${(CASE_SOLD_CHANCE * 100).toFixed(1)}% of cases) aren't counted as scraps: sell those.</div>`;
+      } else if (inp.useCases && inp.cases > 0) {
+        caseNote = `<div class="cc-note">Your own scraps are enough — no cases need opening.</div>`;
+      }
       planOut.innerHTML = `
         <div class="cc-tiles">
           <div><div class="cc-tile-k">You can craft</div><div class="cc-tile-v">${int(plan.n)}</div><div class="cc-tile-s">random ${esc(rarityName)}</div></div>
@@ -560,6 +619,7 @@
         </div>
         <div class="cc-plan-sum">Selling all ${int(plan.n)} brings in about ${money(plan.sale)} (buyers pay the market tax on top, you get the full price);
           the materials are worth ${money(plan.materials)} (yours included, at market price).</div>
+        ${caseNote}
         ${warn.length ? `<div class="cc-note cc-warn">${warn.map(esc).join("<br>")}</div>` : ""}
         <div class="cc-note">Likely profit = the middle outcome; the range is the middle 80% of outcomes.
           ${rolls ? "Both which item you get and its roll are simulated, with the same per-roll market prices as the table."
@@ -573,21 +633,23 @@
       const k = e.target.getAttribute("data-f");
       if (!k) return;
       if (AUTO_FIELDS.includes(k)) { edited.add(k); e.target.classList.remove("cc-auto"); }
-      if (k === "budget" || k === "rarity") {
-        browser.storage.local.set({ [PLAN_KEY]: { budget: field("budget").value, rarity: field("rarity").value } });
-      }
+      if (k === "budget" || k === "rarity" || k === "useCases") savePlan();
       schedulePlan();
     });
     goldHint.addEventListener("click", (e) => {
       if (!e.target.closest("[data-max]") || !game.stock) return;
       field("budget").value = String(Math.floor(game.stock.gold * 100) / 100);
-      browser.storage.local.set({ [PLAN_KEY]: { budget: field("budget").value, rarity: field("rarity").value } });
+      savePlan();
       schedulePlan();
     });
+    function savePlan() {
+      browser.storage.local.set({ [PLAN_KEY]: { budget: field("budget").value, rarity: field("rarity").value, useCases: field("useCases").checked } });
+    }
     root.querySelector("[data-plan-reset]").addEventListener("click", () => { edited.clear(); loadGame(); });
     browser.storage.local.get(PLAN_KEY).then((v) => {
       const st = v[PLAN_KEY] || {};
       if (st.budget != null) field("budget").value = st.budget;
+      field("useCases").checked = st.useCases === true; // off unless you turned it on
       if (st.rarity && RARITIES.some((r) => String(r.tier) === String(st.rarity))) field("rarity").value = String(st.rarity);
       else field("rarity").value = "4"; // Epic
       schedulePlan();
