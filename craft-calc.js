@@ -421,8 +421,10 @@
 
   let stylesInjected = false;
   function ensureStyles() {
-    if (stylesInjected || document.getElementById("wops-cc-styles")) { stylesInjected = true; return; }
-    const st = document.createElement("style");
+    if (stylesInjected) return;
+    // Always (re)write the text: after an extension update the previous version's <style> is still in
+    // the page until it reloads, and skipping it left new rules (e.g. the cases checkbox) unstyled.
+    const st = document.getElementById("wops-cc-styles") || document.createElement("style");
     st.id = "wops-cc-styles";
     st.textContent = `
       .wops-cc{font-family:Saira,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;color:#e7e7ea;}
@@ -464,10 +466,9 @@
       .wops-cc .cc-fields input.cc-auto{border-color:rgba(70,201,139,.35);}
       .wops-cc .cc-fields small{font-size:10px;color:#6b6f7a;min-height:12px;}
       .wops-cc .cc-fields small a{color:#8fb4ff;cursor:pointer;text-decoration:none;}
-      .wops-cc .cc-fields label.cc-check{grid-column:1/-1;flex-direction:row;align-items:flex-start;gap:8px;color:#c9ccd3;font-size:12px;cursor:pointer;}
-      .wops-cc .cc-fields label.cc-check input{width:auto;margin:2px 0 0;padding:0;flex:none;accent-color:#46c98b;}
-      .wops-cc .cc-fields label.cc-check span{display:flex;flex-direction:column;gap:2px;}
-      .wops-cc .cc-fields label.cc-check small{line-height:1.35;}
+      .wops-cc .cc-fields .cc-field{display:flex;flex-direction:column;gap:3px;font-size:11px;color:#9aa0a6;}
+      .wops-cc .cc-fields label.cc-check{flex-direction:row;align-items:center;gap:5px;font-size:10.5px;color:#c9ccd3;cursor:pointer;min-height:12px;}
+      .wops-cc .cc-fields label.cc-check input{width:auto;margin:0;padding:0;flex:none;accent-color:#46c98b;}
       .wops-cc .cc-plan-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:10.5px;color:#6b6f7a;margin-bottom:8px;}
       .wops-cc .cc-tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.08);border-radius:9px;padding:10px 12px;}
       .wops-cc .cc-tile-k{font-size:10px;letter-spacing:.05em;text-transform:uppercase;color:#9aa0a6;}
@@ -475,7 +476,7 @@
       .wops-cc .cc-tile-s{font-size:10.5px;color:#9aa0a6;font-variant-numeric:tabular-nums;}
       .wops-cc .cc-plan-sum{font-size:11.5px;color:#c7c9cf;margin-top:8px;line-height:1.45;}
       .wops-cc .cc-warn{color:#f0c968;}`;
-    document.head.appendChild(st);
+    if (!st.isConnected) document.head.appendChild(st);
     stylesInjected = true;
   }
 
@@ -509,11 +510,10 @@
           <label>Scraps you have<input data-f="haveScraps" inputmode="numeric"><small></small></label>
           <label>Steel you have<input data-f="haveSteel" inputmode="numeric"><small></small></label>
           <label>Market tax %<input data-f="taxPct" inputmode="decimal"><small>you pay it when buying</small></label>
-          <label>Cases you have<input data-f="haveCases" inputmode="numeric"><small>plain Cases</small></label>
-          <label class="cc-check"><input type="checkbox" data-f="useCases"><span>Also open my cases and scrap the drops
-            <small>≈${SCRAPS_PER_CASE.toFixed(2)} scraps per case on average: the common, uncommon and rare drops scrapped
-              (6 / 18 / 54 scraps each). Epic, legendary and mythic drops (${(CASE_SOLD_CHANCE * 100).toFixed(1)}% of cases)
-              are left out — you'd sell those.</small></span></label>
+          <div class="cc-field"><label for="cc-cases">Cases you have</label><input id="cc-cases" data-f="haveCases" inputmode="numeric">
+            <label class="cc-check" title="Counts each plain Case as ≈${SCRAPS_PER_CASE.toFixed(2)} scraps: the average of its common, uncommon and rare drops scrapped (6 / 18 / 54 scraps each). Epic, legendary and mythic drops (${(CASE_SOLD_CHANCE * 100).toFixed(1)}% of cases) are left out — you'd sell those. Only a calculation: nothing is opened for you.">
+              <input type="checkbox" data-f="useCases">count as scraps</label>
+            <small>≈${Math.round(SCRAPS_PER_CASE)} each · epic+ not counted</small></div>
         </div>
         <div class="cc-plan-bar"><button type="button" class="cc-btn" data-plan-reset>Use game values</button><span data-plan-status></span></div>
         <div data-plan-out></div>
@@ -600,12 +600,12 @@
       if (inp.useCases && plan.casesUsed > 0) {
         const casePrice = lastData.res && lastData.res.casePrice;
         const scrapWorth = SCRAPS_PER_CASE * inp.scrapPrice;
-        caseNote = `<div class="cc-note">Open ${int(plan.casesUsed)} of your ${int(inp.cases)} cases for about ${int(plan.caseScrapsUsed)} scraps
-          (an average — the real number varies). One case ≈ ${SCRAPS_PER_CASE.toFixed(2)} scraps ≈ ${money(scrapWorth)} at the scrap price${
+        caseNote = `<div class="cc-note">Counts ${int(plan.casesUsed)} of your ${int(inp.cases)} cases as about ${int(plan.caseScrapsUsed)} scraps — you'd open
+          and scrap them yourself in the game (an average — the real number varies). One case ≈ ${SCRAPS_PER_CASE.toFixed(2)} scraps ≈ ${money(scrapWorth)} at the scrap price${
           typeof casePrice === "number" ? `; a case sells for ${money(casePrice)}${casePrice > scrapWorth ? " — selling them and buying scraps would get you more" : ""}` : ""}.
-          Epic, legendary and mythic drops (${(CASE_SOLD_CHANCE * 100).toFixed(1)}% of cases) aren't counted as scraps: sell those.</div>`;
+          Epic, legendary and mythic drops (${(CASE_SOLD_CHANCE * 100).toFixed(1)}% of cases) aren't counted: sell those.</div>`;
       } else if (inp.useCases && inp.cases > 0) {
-        caseNote = `<div class="cc-note">Your own scraps are enough — no cases need opening.</div>`;
+        caseNote = `<div class="cc-note">Your own scraps are enough — your cases aren't needed.</div>`;
       }
       planOut.innerHTML = `
         <div class="cc-tiles">
