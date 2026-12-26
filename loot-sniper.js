@@ -49,7 +49,7 @@
   const AUTO_KEY = "lootSniperAutoSwitch";        // default off
   const AUTO_PCT_KEY = "lootSniperAutoSwitchPct"; // 100 | 125 | 150 | 175 | 200
   const HIDE_QUAL_KEY = "lootSniperHideQualified"; // default off — hide rows you already have enough damage for
-  const AUTO_COOLDOWN_MS = 8000;             // never auto-switch twice within this window
+  const AUTO_COOLDOWN_MS = 8000;             // how long a switch gets to load before we'd try again
   // Don't auto-switch straight back into a battle we just left: its numbers can be ~2 min stale.
   // Kept short on purpose — round thresholds rise, so a battle you left may soon need more damage
   // again, and when it's then the cheapest top-up it should be allowed back (a 10-min block made it
@@ -887,7 +887,6 @@
   // then we stay and aim for it instead of leaving. `need` is the last scan's snapshot (refreshed
   // every 2 min) — hence the >100% options, to absorb others overtaking you.
   const recentlyLeft = new Map(); // battleId -> when we auto-switched away from it
-  let lastAutoSwitchAt = 0;
   let target = null; // { key, battleId } — the item you're going for
   const targetKey = (r) => r.id + ":" + r.pool + ":" + r.rar;
 
@@ -919,7 +918,9 @@
     const goal = aimed || here.reduce((a, b) => (a.dmg >= b.dmg ? a : b)); // else: every listed row here
     if (!isDone(goal)) return;
     const now = Date.now();
-    if (now - lastAutoSwitchAt < AUTO_COOLDOWN_MS) return;
+    // Still on the battle we just switched away from: the page is loading, don't switch again. Once
+    // you're in the new battle there's nothing to wait for — it may only need one or two hits.
+    if (now - (recentlyLeft.get(cur) || 0) < AUTO_COOLDOWN_MS) return;
     const next = lastRows
       .filter((r) => !isDone(r) && (r.id === cur || !(now - (recentlyLeft.get(r.id) || 0) < AUTO_REVISIT_BLOCK_MS)))
       .sort((a, b) => remaining(a) - remaining(b) || a.dmg - b.dmg)[0];
@@ -937,7 +938,6 @@
       return;
     }
     recentlyLeft.set(cur, now);
-    lastAutoSwitchAt = now;
     setAutoNote(`${time} · ${autoPct}% reached for the ${what(goal)} — switched to the ${pool(next)} ${what(next)} (${fmtDamage(remaining(next))} more damage).`);
     scheduleRender();
     navigate("/battle/" + next.id);
