@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "WarEra Ops",
-  "version": "0.4.8",
+  "version": "0.4.9",
   "description": "Extra stats, a live battle damage tracker, loot sniping, craft and employee advice, and map overlays for the WarEra browser game.",
   "browser_specific_settings": {
     "gecko": {
@@ -47,7 +47,7 @@
   "content_scripts": [
     {
       "matches": ["https://app.warera.io/*"],
-      "js": ["browser-polyfill.js", "common.js", "ops-window.js", "menu.js", "rankings.js", "country-rankings.js", "mu-rankings.js", "inventory-export.js", "battle-money-totals.js", "account-inventory-value.js", "battle-contracts.js", "battle-bonus.js", "intel-feed.js", "hud-regen.js", "loot-sniper.js", "loot-thresholds.js", "expected-loot-value.js", "profit-tracker.js", "craft-calc.js", "workforce-core.js", "workforce.js"],
+      "js": ["browser-polyfill.js", "common.js", "ops-window.js", "menu.js", "rankings.js", "country-rankings.js", "mu-rankings.js", "inventory-export.js", "battle-money-totals.js", "account-inventory-value.js", "battle-contracts.js", "battle-bonus.js", "intel-feed.js", "hud-regen.js", "loot-sniper.js", "loot-thresholds.js", "expected-loot-value.js", "round-damage.js", "profit-tracker.js", "craft-calc.js", "workforce-core.js", "workforce.js"],
       "run_at": "document_idle"
     },
     {
