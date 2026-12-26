@@ -214,18 +214,43 @@
       att: { name: att.name, flag: att.code },
       def: { name: def.name, flag: def.code },
     };
+    if (hit && hit.roundId && pastRounds.has(meta.roundId)) meta.roundId = hit.roundId; // lagging answer
     metaCache.set(battleId, meta);
     return meta;
   }
 
+  // A battle moved on to a new round (seen in the live data or in your own hit). The old round's loot
+  // can't be won any more: drop its rows and cached scan. Returns true if this really is a new round.
+  const pastRounds = new Set(); // rounds already superseded, so a lagging answer can't bring one back
+  function setRound(battleId, roundId) {
+    const meta = metaCache.get(battleId);
+    if (!meta || !roundId || meta.roundId === roundId || pastRounds.has(roundId)) return false;
+    if (meta.roundId) {
+      pastRounds.add(meta.roundId);
+      poolCache.delete(rowKey({ id: battleId, pool: "round", rid: meta.roundId }));
+    }
+    meta.roundId = roundId;
+    lastRows = lastRows.filter((r) => r.id !== battleId || r.pool !== "round" || r.rid === roundId);
+    return true;
+  }
+  // Fetch the new round's loot. Not a forced scan: everything else still comes from the cache.
+  // Auto-switch waits for it, or it would judge the battle without its round loot.
+  let awaitingNewRound = false;
+  function rescanForNewRound() {
+    if (!eff()) return; // the scan that runs when the tab is shown again picks it up
+    awaitingNewRound = true;
+    requestScan(false);
+  }
+
   // ── live round progress (battle.getLiveBattleData) ─────────────────────────
   // Confirmed live: { battle: { roundIds, roundHistory: [{ wonBy: "attacker"|"defender", ... }] },
-  //   round: { attackerPoints, defenderPoints, ... } } — current round number is roundIds.length.
+  //   round: { roundId, attackerPoints, defenderPoints, ... } } — current round number is roundIds.length.
+  // Returns true if the battle turned out to be in a newer round than we knew.
   const liveByBattle = new Map(); // battleId -> { round, attWon, defWon, attPts, defPts }
   async function fetchLive(battleId) {
     try {
       const d = await batchedGet("battle.getLiveBattleData", { battleId });
-      if (!d || !d.battle) return;
+      if (!d || !d.battle) return false;
       const hist = d.battle.roundHistory || [];
       liveByBattle.set(battleId, {
         round: (d.battle.roundIds || []).length || hist.length + 1,
@@ -234,12 +259,14 @@
         attPts: (d.round && d.round.attackerPoints) || 0,
         defPts: (d.round && d.round.defenderPoints) || 0,
       });
-    } catch (_) {}
+      return setRound(battleId, d.round && d.round.roundId);
+    } catch (_) { return false; }
   }
   async function refreshLive(rows) {
     const ids = [...new Set(rows.map((r) => r.id))];
-    await Promise.all(ids.map(fetchLive));
+    const newRound = await Promise.all(ids.map(fetchLive));
     scheduleRender();
+    if (newRound.some(Boolean)) rescanForNewRound();
   }
 
   // ── scan one pool of one battle: cheapest (min value) entry per selected rarity ─────────────────
@@ -433,7 +460,7 @@
           <input type="checkbox" data-auto ${autoSwitch ? "checked" : ""}> Auto-switch to next battle at
         </label>
         <select data-auto-pct title="100% = exactly the damage needed for the item. Shooting a bit more guards against others overtaking you.">${autoPctOptionsHTML()}</select>
-        <label title="Hide the items you've already dealt enough damage for (the green ✓ rows)">
+        <label title="Hide an item once you've dealt the chosen % of the damage it needs (the 100–200% setting next to auto-switch, also when auto-switch is off)">
           <input type="checkbox" data-hide-qual ${hideQualified ? "checked" : ""}> Hide loot I already get
         </label>
         <span style="flex:1 1 auto;"></span>
@@ -547,20 +574,30 @@
     if (own === null) return `<span style="opacity:0.4;" title="Couldn't look up your damage">?</span>`;
     if (own.position === -1) return `<span style="opacity:0.38;" title="You haven't fought here yet">—</span>`;
     const qual = own.value >= need;
+    const pct = Math.floor((own.value / need) * 100);
+    // Enough for the item, but not yet at the higher % you chose: show how far along you are.
+    const progress = qual && own.value < need * (autoPct / 100)
+      ? `<div style="font-size:9.5px;opacity:0.65;" title="You have enough for this item right now, but chose to go on until ${autoPct}%">${pct}% of ${autoPct}%</div>` : "";
+    const source = own.live ? "counted from your own hits"
+      : `rank #${own.position} · from WarEra's ranking, which can be a minute or two behind`;
     return `<span class="ls-you" style="color:${qual ? QUAL_GREEN : "#e2a3a3"};"
-      title="Your damage · rank #${own.position}${qual ? " — already enough for this item" : " — not enough yet"}">${fmtDamage(own.value)}</span>`;
+      title="Your damage · ${source}${qual ? " — already enough for this item" : " — not enough yet"}">${own.live ? "" : "~"}${fmtDamage(own.value)}</span>${progress}`;
   }
 
   // ── your own damage per row (whether you already qualify for the loot) ───────────────────────────
   // The merged-ranking "how much have I dealt here" lookup implicitly scopes to the viewer's WarEra
   // session cookie, which only the MAIN-world page can provide — so we ask tools/dmg-lines/map.js's
   // requestOwnPosition helper over the shared postMessage channel.
-  let ownByKey = {};         // "battleId:pool" -> { position, value } | null (failed) | undefined (loading)
+  // rowKey -> { position, value, live, unsureUntil } | null (failed) | undefined (loading).
+  // live = counted from your own hits, so not subject to the ranking's lag.
+  let ownByKey = {};
+  const RANKING_LAG_MS = 3 * 60000; // after this, the ranking should include a hit
   let latestReqByKey = {};   // key -> most recent reqId, to drop superseded answers
   let ownReqSeq = 0;
   let lastRows = [];         // the rows currently on screen, so an ownPosition reply can re-render them
   let seenHitIds = new Set(); // roundDamages.hit _id's already applied — dedupes a replayed "ownHit"
-  const rowKey = (r) => r.id + ":" + r.pool;
+  // Round damage starts from zero every round, so the round is part of the key.
+  const rowKey = (r) => r.id + ":" + r.pool + (r.pool === "round" ? ":" + r.rid : "");
 
   function ensureOwnPositions(rows) {
     // "All" can now put several rarity rows on the same (battleId, pool) — own damage dealt doesn't
@@ -592,55 +629,74 @@
     renderScheduled = true;
     requestAnimationFrame(() => { renderScheduled = false; renderRows(lastRows, false); });
   }
+  // Damage never goes down, so known amounts stay useful after a filter change or closing the tab.
   function pruneOwn(rows) {
     const live = new Set(rows.map(rowKey));
-    for (const k of Object.keys(ownByKey)) if (!live.has(k)) delete ownByKey[k];
+    for (const k of Object.keys(ownByKey)) if (!live.has(k) && !(ownByKey[k] && ownByKey[k].position >= 1)) delete ownByKey[k];
     for (const k of Object.keys(latestReqByKey)) if (!live.has(k)) delete latestReqByKey[k];
   }
+  // Runs whether or not the tab is on screen: on a phone the window is minimized while you fight, and
+  // hits missed then can only be read back from the lagging ranking.
   function onOwnMessage(e) {
     if (e.source !== window || e.origin !== window.location.origin) return;
     const d = e.data;
     if (!d || d.__wdl !== CHANNEL) return;
-    if (!eff()) return;
+    if (d.kind === "ownPosition") onOwnPosition(d);
+    else if (d.kind === "ownHit") onOwnHit(d);
+  }
 
-    if (d.kind === "ownPosition") {
-      const key = d.battleId + ":" + d.pool;
-      if (!(key in ownByKey)) return;                 // not a row we're tracking
-      if (latestReqByKey[key] !== d.reqId) return;    // superseded by a newer request — ignore
-      const prev = ownByKey[key];
-      const incoming = d.position === null ? null : { position: d.position, value: d.value };
+  function onOwnPosition(d) {
+    // The most recent request for a row; superseded (or someone else's) answers match nothing.
+    const key = Object.keys(latestReqByKey).find((k) => latestReqByKey[k] === d.reqId);
+    if (!key || !key.startsWith(d.battleId + ":" + d.pool)) return;
+    const prev = ownByKey[key];
+    const incoming = d.position === null ? null : { position: d.position, value: d.value };
+    if (prev && prev.position >= 1) {
       // This endpoint is confirmed to lag up to a couple of minutes behind a real hit — never let a
-      // late, still-stale read regress a value an "ownHit" below has already bumped optimistically.
-      ownByKey[key] = (incoming && prev && prev.value > incoming.value)
-        ? { position: Math.max(prev.position || 0, incoming.position), value: prev.value }
-        : incoming;
-      scheduleRender();
-      checkAutoSwitch();
-      return;
+      // failed or still-stale read replace an amount we already know. (+1: rounding differences.)
+      if (!incoming || incoming.position < 1) return;
+      ownByKey[key] = incoming.value > prev.value + 1
+        ? Object.assign(incoming, { unsureUntil: prev.unsureUntil })
+        : Object.assign({}, prev, { position: incoming.position });
+    } else {
+      ownByKey[key] = incoming;
+    }
+    scheduleRender();
+    checkAutoSwitch();
+  }
+
+  // Instant path: the attack/defend button's own response (see hook.js), not subject to the ranking
+  // endpoint's lag at all. The round total in it is authoritative. There's no such total for the
+  // battle (cumulative across every round), so each hit is added to what we already had.
+  function onOwnHit(d) {
+    if (d.hitId) { if (seenHitIds.has(d.hitId)) return; seenHitIds.add(d.hitId); }
+    const newRound = setRound(d.battleId, d.roundId);
+    const known = (k) => (ownByKey[k] && ownByKey[k].position >= 1 ? ownByKey[k] : null);
+
+    const rid = d.roundId || (metaCache.get(d.battleId) || {}).roundId;
+    const roundPrefix = d.battleId + ":round:";
+    if (rid && d.roundTotal != null) {
+      const prev = known(roundPrefix + rid);
+      ownByKey[roundPrefix + rid] = { position: prev ? prev.position : 1, live: true,
+        value: Math.max(prev ? prev.value : 0, d.roundTotal) };
     }
 
-    if (d.kind === "ownHit") {
-      // Instant path: the attack/defend button's own response (see hook.js), not subject to the
-      // ranking endpoint's lag at all. "round" has an authoritative total straight from the hit
-      // response (userRoundDamages); "battle" (cumulative across every round) has no such total here,
-      // so we accumulate this hit's own damage onto whatever we already had — see ensureOwnPositions'
-      // dedupe-by-rowKey comment for why battle/round share damage-dealt tracking either way.
-      if (d.hitId) { if (seenHitIds.has(d.hitId)) return; seenHitIds.add(d.hitId); }
-      let changed = false;
-      const battleKey = d.battleId + ":battle";
-      if (battleKey in ownByKey) {
-        const prevVal = (ownByKey[battleKey] && ownByKey[battleKey].value) || 0;
-        ownByKey[battleKey] = { position: 1, value: prevVal + d.damages };
-        changed = true;
-      }
-      const roundKey = d.battleId + ":round";
-      if (roundKey in ownByKey && d.roundTotal != null) {
-        const prevVal = (ownByKey[roundKey] && ownByKey[roundKey].value) || 0;
-        ownByKey[roundKey] = { position: 1, value: Math.max(prevVal, d.roundTotal) };
-        changed = true;
-      }
-      if (changed) { scheduleRender(); checkAutoSwitch(); }
-    }
+    const battleKey = d.battleId + ":battle";
+    const now = Date.now();
+    const before = ownByKey[battleKey];
+    const prev = known(battleKey);
+    // Without a starting amount (the sniper never looked this battle up) the sum is only a minimum;
+    // it stays marked as unsure until the ranking has had time to catch up.
+    const sure = !!before && !(before.unsureUntil > now);
+    let roundsSum = 0;
+    for (const k of Object.keys(ownByKey)) if (k.startsWith(roundPrefix) && known(k)) roundsSum += ownByKey[k].value;
+    ownByKey[battleKey] = { position: prev ? prev.position : 1, live: sure,
+      unsureUntil: sure ? 0 : now + RANKING_LAG_MS,
+      value: Math.max((prev ? prev.value : 0) + d.damages, roundsSum) };
+
+    scheduleRender();
+    if (newRound) rescanForNewRound();
+    checkAutoSwitch();
   }
 
   function renderRows(rows, scanning) {
@@ -658,9 +714,10 @@
       return;
     }
     const isQual = (r) => { const o = ownByKey[rowKey(r)]; return !!(o && o.position >= 1 && o.value >= r.dmg); };
-    const sorted = rows.filter((r) => !(hideQualified && isQual(r))).sort((a, b) => a.dmg - b.dmg);
+    // Hidden only at the chosen %, not at 100%: with 175% you want to keep shooting at it until then.
+    const sorted = rows.filter((r) => !(hideQualified && isDone(r))).sort((a, b) => a.dmg - b.dmg);
     if (!sorted.length) {
-      body.innerHTML = `<div style="opacity:0.6;padding:8px 2px;">You already have enough damage for every listed item${scanning ? " so far — still scanning…" : "."} Untick "Hide loot I already get" to see them.</div>`;
+      body.innerHTML = `<div style="opacity:0.6;padding:8px 2px;">You've reached ${autoPct}% of the damage needed for every listed item${scanning ? " so far — still scanning…" : "."} Untick "Hide loot I already get" to see them.</div>`;
       body._lsHtml = null;
       return;
     }
@@ -763,12 +820,15 @@
         let meta;
         try { meta = await getBattleMeta(battleId); } catch (_) { done++; return; }
         if (meta.tournament) { done++; return; } // no country to belong to — never snipeable, skip entirely
-        const livePromise = fetchLive(battleId); // round progress column — batched alongside the ranking reads
+        // Round progress column, and the current round id (meta is cached for minutes, so its round can
+        // be over already) — hence before the ranking reads.
+        await fetchLive(battleId);
+        if (seq !== scanSeq) return;
         const pools = [{ pool: "battle", idp: { battleId } }];
         if (meta.roundId) pools.push({ pool: "round", idp: { roundId: meta.roundId } });
         for (const p of pools) {
           if (seq !== scanSeq) return;
-          const cacheKey = battleId + ":" + p.pool;
+          const cacheKey = rowKey({ id: battleId, pool: p.pool, rid: p.idp.roundId });
           let entry = poolCache.get(cacheKey);
           const canReuse = entry && !forceFresh && entry.coveredDownTo <= minSel &&
             (Date.now() - entry.at < POOL_CACHE_TTL_MS);
@@ -787,17 +847,17 @@
           for (const r of selected) {
             const c = entry.cheapest[r];
             if (!c) continue;
-            rows.push({ id: battleId, pool: p.pool, rid: p.pool === "round" ? meta.roundId : undefined, rar: r,
+            rows.push({ id: battleId, pool: p.pool, rid: p.idp.roundId, rar: r,
               dmg: c.value, code: c.code, capped: entry.capped && r === entry.coveredDownTo,
               att: meta.att, def: meta.def });
           }
         }
-        await livePromise;
         done++;
         if (seq === scanSeq) { renderRows(rows, true); setStatus(`Scanning ${done}/${ids.length} battles…`); }
       });
       if (seq === scanSeq) {
         lastRows = rows;
+        awaitingNewRound = false;
         pruneOwn(rows);
         renderRows(rows, false);
         setStatus(`${rows.length} snipe${rows.length === 1 ? "" : "s"} · scanned ${ids.length} battles · ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`);
@@ -806,6 +866,7 @@
       }
     } catch (err) {
       console.warn("[WarEra Ops] loot sniper scan failed:", err);
+      if (seq === scanSeq) awaitingNewRound = false;
       if (seq === scanSeq) setStatus("Scan failed — will retry on the next refresh.");
     } finally {
       scanning = false;
@@ -849,7 +910,7 @@
     if (el) el.textContent = text || "";
   }
   function checkAutoSwitch() {
-    if (!autoSwitch || !mountEl) return;
+    if (!autoSwitch || !mountEl || awaitingNewRound) return;
     const cur = currentBattleId();
     if (!cur) return;
     const here = lastRows.filter((r) => r.id === cur);
@@ -975,6 +1036,7 @@
       autoPct = AUTO_PCTS.includes(changes[AUTO_PCT_KEY].newValue) ? changes[AUTO_PCT_KEY].newValue : 100;
       const sel = document.getElementById(PANEL_ID)?.querySelector("[data-auto-pct]");
       if (sel) sel.value = String(autoPct);
+      scheduleRender(); // the % also decides when a row is hidden
       checkAutoSwitch();
     }
   });
@@ -1005,7 +1067,9 @@
       removePanel();
       mountEl = null;
       tabShown = false;
-      ownByKey = {}; latestReqByKey = {}; lastRows = [];
+      lastRows = [];
+      awaitingNewRound = false;
+      pruneOwn([]);
     },
     onShow() { tabShown = true; schedulePolling(); catchUp(); if (lastRows.length) refreshLive(lastRows); },
     onHide() { tabShown = false; schedulePolling(); },
