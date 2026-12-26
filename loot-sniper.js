@@ -329,6 +329,7 @@
     shadow: "0 6px 20px rgba(0,0,0,0.6)", font: "\"Saira\", system-ui, sans-serif",
   };
   const QUAL_GREEN = "#3bb273"; // WarEra's own loot/uncommon green — "you already qualify here"
+  const GOING_ORANGE = "#ec9a4e"; // enough for the item, but not yet at the higher % you chose
 
   const CSS = `
     #${PANEL_ID} .ls-table { width:100%; border-collapse:separate; border-spacing:0 5px; font-size:12.5px; }
@@ -353,6 +354,10 @@
     #${PANEL_ID} .ls-row.qual > td { background:rgba(59,178,115,0.15); border-color:rgba(59,178,115,0.28); }
     #${PANEL_ID} .ls-row.qual:hover > td { background:rgba(59,178,115,0.24); }
     #${PANEL_ID} .ls-row.qual > td:first-child { border-left:3px solid ${QUAL_GREEN}; padding-left:7px; }
+    #${PANEL_ID} .ls-row.going > td { background:rgba(236,154,78,0.13); border-color:rgba(236,154,78,0.28); }
+    #${PANEL_ID} .ls-row.going:hover > td { background:rgba(236,154,78,0.22); }
+    #${PANEL_ID} .ls-row.going > td:first-child { border-left-color:${GOING_ORANGE}; }
+    #${PANEL_ID} .ls-row.going .ls-check { color:${GOING_ORANGE}; }
     #${PANEL_ID} .ls-bt { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-weight:600; max-width:170px; }
     #${PANEL_ID} .ls-pool { display:inline-block; font-size:10px; font-weight:700; letter-spacing:.4px; padding:2px 6px;
       border-radius:5px; background:rgba(255,255,255,0.09); color:rgba(238,240,244,0.6); margin-right:6px; vertical-align:middle; }
@@ -576,11 +581,12 @@
     const qual = own.value >= need;
     const pct = Math.floor((own.value / need) * 100);
     // Enough for the item, but not yet at the higher % you chose: show how far along you are.
-    const progress = qual && own.value < need * (autoPct / 100)
+    const going = qual && own.value < need * (autoPct / 100);
+    const progress = going
       ? `<div style="font-size:9.5px;opacity:0.65;" title="You have enough for this item right now, but chose to go on until ${autoPct}%">${pct}% of ${autoPct}%</div>` : "";
     const source = own.live ? "counted from your own hits"
       : `rank #${own.position} · from WarEra's ranking, which can be a minute or two behind`;
-    return `<span class="ls-you" style="color:${qual ? QUAL_GREEN : "#e2a3a3"};"
+    return `<span class="ls-you" style="color:${going ? GOING_ORANGE : qual ? QUAL_GREEN : "#e2a3a3"};"
       title="Your damage · ${source}${qual ? " — already enough for this item" : " — not enough yet"}">${own.live ? "" : "~"}${fmtDamage(own.value)}</span>${progress}`;
   }
 
@@ -727,12 +733,13 @@
       const approx = r.capped ? `<span title="Deeper than we scan — the real cutoff is a bit lower">≥</span>` : "";
       const own = ownByKey[rowKey(r)];
       const qual = isQual(r);
+      const going = qual && !isDone(r); // orange instead of green: keep shooting until your %
       const aimed = !!(target && target.key === targetKey(r));
       return `
-      <tr class="ls-row${qual ? " qual" : ""}${aimed ? " target" : ""}" data-row data-battle-id="${esc(r.id)}" data-target-key="${esc(targetKey(r))}"${aimed ? ` title="Auto-switch waits until you have enough damage for this item"` : ""}>
+      <tr class="ls-row${qual ? " qual" : ""}${going ? " going" : ""}${aimed ? " target" : ""}" data-row data-battle-id="${esc(r.id)}" data-target-key="${esc(targetKey(r))}"${aimed ? ` title="Auto-switch waits until you have enough damage for this item"` : ""}>
         <td>
           <div class="ls-bt">
-            ${qual ? `<span class="ls-check" title="You already have enough damage for this item">✓</span>` : ""}<span class="ls-pool" title="${poolTitle}">${poolLabel}</span><span class="ls-side" title="${esc(r.def.name)}">${flagImg(r.def.flag)}${sideName(r.def)}</span><span class="ls-vs" style="opacity:0.45;"> vs </span><span class="ls-side" title="${esc(r.att.name)}">${flagImg(r.att.flag)}${sideName(r.att)}</span>
+            ${qual ? `<span class="ls-check" title="You already have enough damage for this item${going ? `, but not yet the ${autoPct}% you chose` : ""}">✓</span>` : ""}<span class="ls-pool" title="${poolTitle}">${poolLabel}</span><span class="ls-side" title="${esc(r.def.name)}">${flagImg(r.def.flag)}${sideName(r.def)}</span><span class="ls-vs" style="opacity:0.45;"> vs </span><span class="ls-side" title="${esc(r.att.name)}">${flagImg(r.att.flag)}${sideName(r.att)}</span>
           </div>
         </td>
         <td>${roundCellHTML(liveByBattle.get(r.id))}</td>
@@ -750,7 +757,7 @@
           <th title="Round number · rounds won (defender–attacker) · ground points this round (first to ${POINTS_TO_WIN_ROUND})"><span class="ls-long">Round</span><span class="ls-short">Rnd</span></th>
           <th class="r" title="Damage needed to snipe this item">Need</th>
           <th>Loot</th>
-          <th class="r" title="Your own damage dealt in this pool — green once it's already enough">You</th>
+          <th class="r" title="Your own damage dealt in this pool — orange once it's enough for the item, green once you've reached the % you chose">You</th>
         </tr></thead>
         <tbody>${trs}</tbody>
       </table>`;
