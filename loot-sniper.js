@@ -4,8 +4,9 @@
 // needed) first, with each battle's live round progress (round number, rounds won, ground points).
 //
 // Optional auto-switch (off by default, toggled in the tab): while you're on a battle page from the
-// list, once your damage there reaches the chosen % (100-200) of that battle's cheapest listed snipe,
-// it navigates to the next-cheapest battle you don't have yet. Scanning normally only runs while the
+// list, once your damage there reaches the chosen % (100-200) of the item you're going for, it goes
+// for the listed item that needs the least EXTRA damage (counting what you've already dealt) — which
+// can be another item in the battle you're on, in which case it stays. Scanning normally only runs while the
 // tab is on screen; with auto-switch on it keeps running while the window is minimized too.
 //
 // It scans WarEra's OWN API directly, client-side — no backend involved — at the cost of only
@@ -49,7 +50,11 @@
   const AUTO_PCT_KEY = "lootSniperAutoSwitchPct"; // 100 | 125 | 150 | 175 | 200
   const HIDE_QUAL_KEY = "lootSniperHideQualified"; // default off — hide rows you already have enough damage for
   const AUTO_COOLDOWN_MS = 8000;             // never auto-switch twice within this window
-  const AUTO_REVISIT_BLOCK_MS = 10 * 60000;  // don't auto-switch back into a battle we just left
+  // Don't auto-switch straight back into a battle we just left: its numbers can be ~2 min stale.
+  // Kept short on purpose — round thresholds rise, so a battle you left may soon need more damage
+  // again, and when it's then the cheapest top-up it should be allowed back (a 10-min block made it
+  // skip those and pick a far more expensive battle instead).
+  const AUTO_REVISIT_BLOCK_MS = 2 * 60000;
   const POINTS_TO_WIN_ROUND = 300;           // WarEra's pointsToWinRound (from its frontend bundle)
   const DEF_COLOR = "#5b9bff", ATT_COLOR = "#ff8a4c";
   const PANEL_ID = "warera-ops-loot-sniper-panel";
@@ -424,7 +429,7 @@
         <div data-rarities style="display:flex;flex-wrap:wrap;gap:5px;">${rarityChipsHTML()}</div>
       </div>
       <div class="ls-toolbar" style="margin-bottom:4px;">
-        <label title="When you've dealt enough damage for the item you're going for (the row you clicked — outlined in gold — or, if you came another way, every item listed for that battle), jump to the next-cheapest battle in this list you don't have yet. Keeps running while the window is minimized.">
+        <label title="When you've dealt enough damage for the item you're going for (the row you clicked — outlined in gold — or, if you came another way, every item listed for that battle), go for the listed item that needs the least extra damage — counting what you've already dealt, and including other items in the battle you're on (then it stays). Keeps running while the window is minimized.">
           <input type="checkbox" data-auto ${autoSwitch ? "checked" : ""}> Auto-switch to next battle at
         </label>
         <select data-auto-pct title="100% = exactly the damage needed for the item. Shooting a bit more guards against others overtaking you.">${autoPctOptionsHTML()}</select>
@@ -807,9 +812,11 @@
   // list, or the row auto-switch brought you to (a battle can list a cheap Uncommon AND a pricier Rare
   // in the same pool; reaching the Uncommon must not make it leave while you're after the Rare).
   // Arrived some other way (or that item is no longer listed)? Then the battle is done once EVERY row
-  // listed for it is done. Then we jump to the cheapest row elsewhere that isn't done yet. `need` is
-  // the last scan's snapshot (refreshed every 2 min) — hence the >100% options, to absorb others
-  // overtaking you.
+  // listed for it is done. Then we pick, among every row that isn't done, the one needing the least
+  // EXTRA damage (autoPct% of its need minus what you've already dealt in that pool) — that can be
+  // another row in this same battle (e.g. the battle-pool Rare 10k away after the round Rare), and
+  // then we stay and aim for it instead of leaving. `need` is the last scan's snapshot (refreshed
+  // every 2 min) — hence the >100% options, to absorb others overtaking you.
   const recentlyLeft = new Map(); // battleId -> when we auto-switched away from it
   let lastAutoSwitchAt = 0;
   let target = null; // { key, battleId } — the item you're going for
@@ -822,6 +829,12 @@
   function isDone(r) {
     const o = ownByKey[rowKey(r)];
     return !!(o && o.position >= 1 && o.value >= r.dmg * (autoPct / 100));
+  }
+  // Extra damage still needed for a row at the chosen %. Unknown own damage counts as none.
+  function remaining(r) {
+    const o = ownByKey[rowKey(r)];
+    const have = o && o.position >= 1 ? o.value : 0;
+    return Math.max(0, r.dmg * (autoPct / 100) - have);
   }
   function setAutoNote(text) {
     const el = document.getElementById(PANEL_ID)?.querySelector("[data-auto-note]");
@@ -838,18 +851,25 @@
     if (!isDone(goal)) return;
     const now = Date.now();
     if (now - lastAutoSwitchAt < AUTO_COOLDOWN_MS) return;
-    const next = lastRows.slice().sort((a, b) => a.dmg - b.dmg).find((r) =>
-      r.id !== cur && !isDone(r) && !(now - (recentlyLeft.get(r.id) || 0) < AUTO_REVISIT_BLOCK_MS));
+    const next = lastRows
+      .filter((r) => !isDone(r) && (r.id === cur || !(now - (recentlyLeft.get(r.id) || 0) < AUTO_REVISIT_BLOCK_MS)))
+      .sort((a, b) => remaining(a) - remaining(b) || a.dmg - b.dmg)[0];
     const time = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
     const what = (r) => `${RARITY_NAMES[(r.rar || itemRarity(r.code) || 1) - 1]} in ${r.def.name} vs ${r.att.name}`;
+    const pool = (r) => (r.pool === "battle" ? "battle" : "round");
     if (!next) {
       setAutoNote(`${time} · ${autoPct}% reached for the ${what(goal)}, but there's no other battle left to snipe.`);
       return;
     }
+    target = { key: targetKey(next), battleId: next.id };
+    if (next.id === cur) { // no navigation, so no cooldown: the new target isn't done, so this can't loop
+      setAutoNote(`${time} · ${autoPct}% reached for the ${what(goal)} — staying for the ${pool(next)} ${what(next)}: only ${fmtDamage(remaining(next))} more damage.`);
+      scheduleRender();
+      return;
+    }
     recentlyLeft.set(cur, now);
     lastAutoSwitchAt = now;
-    target = { key: targetKey(next), battleId: next.id };
-    setAutoNote(`${time} · ${autoPct}% reached for the ${what(goal)} — switched to the ${what(next)}.`);
+    setAutoNote(`${time} · ${autoPct}% reached for the ${what(goal)} — switched to the ${pool(next)} ${what(next)} (${fmtDamage(remaining(next))} more damage).`);
     scheduleRender();
     navigate("/battle/" + next.id);
   }
