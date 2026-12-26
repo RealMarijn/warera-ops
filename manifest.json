@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "WarEra Ops",
-  "version": "0.4.7",
+  "version": "0.4.8",
   "description": "Extra stats, a live battle damage tracker, loot sniping, craft and employee advice, and map overlays for the WarEra browser game.",
   "browser_specific_settings": {
     "gecko": {

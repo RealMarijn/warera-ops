@@ -649,16 +649,19 @@
     const body = panel.querySelector("[data-body]");
     if (selectedRarities.size === 0) {
       body.innerHTML = `<div style="opacity:0.6;padding:8px 2px;">Pick a rarity above to start sniping.</div>`;
+      body._lsHtml = null;
       return;
     }
     if (!rows.length) {
       body.innerHTML = `<div style="opacity:0.6;padding:8px 2px;">${scanning ? "Scanning…" : "No snipeable loot of the selected rarities in any ongoing battle right now."}</div>`;
+      body._lsHtml = null;
       return;
     }
     const isQual = (r) => { const o = ownByKey[rowKey(r)]; return !!(o && o.position >= 1 && o.value >= r.dmg); };
     const sorted = rows.filter((r) => !(hideQualified && isQual(r))).sort((a, b) => a.dmg - b.dmg);
     if (!sorted.length) {
       body.innerHTML = `<div style="opacity:0.6;padding:8px 2px;">You already have enough damage for every listed item${scanning ? " so far — still scanning…" : "."} Untick "Hide loot I already get" to see them.</div>`;
+      body._lsHtml = null;
       return;
     }
     const trs = sorted.map((r) => {
@@ -681,7 +684,9 @@
         <td class="r">${youCellHTML(own, r.dmg)}</td>
       </tr>`;
     }).join("");
-    body.innerHTML = `
+    // Rebuilt on every scan step and every own-damage reply: skip the DOM rewrite (and the re-layout
+    // it costs) when nothing in the table actually changed.
+    const html = `
       <table class="ls-table">
         <thead><tr>
           <th>Battle</th>
@@ -692,6 +697,9 @@
         </tr></thead>
         <tbody>${trs}</tbody>
       </table>`;
+    if (body._lsHtml === html) return;
+    body._lsHtml = html;
+    body.innerHTML = html;
     body.querySelectorAll("[data-row]").forEach((row) => {
       row.addEventListener("click", () => {
         // Remember WHICH item you went for — a battle can list a cheap Uncommon and a pricier Rare in

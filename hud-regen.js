@@ -51,9 +51,7 @@
   }
 
   function findDebuffPill() {
-    for (const path of document.querySelectorAll("svg path")) {
-      const d = path.getAttribute("d") || "";
-      if (!d.startsWith(INDEBUFF_PATH_PREFIX)) continue;
+    for (const path of document.querySelectorAll(`svg path[d^="${INDEBUFF_PATH_PREFIX}"]`)) {
       const pill = path.closest('[aria-haspopup="dialog"]');
       if (!pill) continue;
       const ms = parseCountdownMs(pill.textContent);
@@ -226,10 +224,11 @@
     scheduled = true;
     // setTimeout rather than requestAnimationFrame — see account-inventory-value.js's identical
     // comment: rAF is throttled in a background tab, which would leave this stuck stale there.
+    // Throttled (was 0 ms): the game changes its DOM many times a second; 250 ms is plenty here.
     setTimeout(() => {
       scheduled = false;
       sync();
-    }, 0);
+    }, 250);
   }
 
   function activate() {

@@ -142,9 +142,8 @@
   function findContractClusters() {
     const found = [];
     const seen = new Set();
-    const paths = Array.from(document.querySelectorAll("svg path")).filter((p) =>
-      (p.getAttribute("d") || "").startsWith(CONTRACT_GLYPH)
-    );
+    // Attribute-prefix selector: matched natively, instead of reading every icon path's "d" in JS.
+    const paths = document.querySelectorAll(`svg path[d^="${CONTRACT_GLYPH}"]`);
     for (const p of paths) {
       const holder = p.closest(".a6izou0");
       const pill = holder && holder.parentElement;
@@ -153,9 +152,7 @@
       const cluster = wrapper && wrapper.parentElement;
       if (!cluster || seen.has(wrapper)) continue;
       // Scope to the header: the same cluster also holds the bounty (target) icon.
-      const hasBounty = Array.from(cluster.querySelectorAll("svg path")).some((q) =>
-        (q.getAttribute("d") || "").startsWith(BOUNTY_GLYPH)
-      );
+      const hasBounty = !!cluster.querySelector(`svg path[d^="${BOUNTY_GLYPH}"]`);
       if (!hasBounty) continue;
       seen.add(wrapper);
       found.push({ wrapper, cluster, x: pill.getBoundingClientRect().left });
@@ -254,10 +251,11 @@
   function scheduleSync() {
     if (!active || scheduled) return;
     scheduled = true;
-    requestAnimationFrame(() => {
+    // Throttled: the game changes its DOM many times a second; once per 250 ms is plenty here.
+    setTimeout(() => {
       scheduled = false;
       sync();
-    });
+    }, 250);
   }
 
   function activate() {

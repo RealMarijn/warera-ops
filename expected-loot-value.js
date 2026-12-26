@@ -194,13 +194,21 @@
     el.childNodes.forEach((n) => { if (n.id !== INLINE_ID) t += n.textContent; });
     return t.trim();
   }
-  // The header's own text (its first non-blank direct text node), so the ⓘ icon inside it doesn't matter.
-  function isAlertHeading(el) {
-    for (const n of el.childNodes) {
-      if (n.nodeType === 3 && /\S/.test(n.nodeValue)) return /^\s*ongoing battles\s*$/i.test(n.nodeValue);
-    }
-    return false;
+  // Text lookups go through XPath: the browser matches natively instead of this script looping over
+  // every div/span on the page in JS (which, run after every DOM change, cost ~15% of the tab's CPU).
+  const LOWER = "translate(normalize-space(.), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')";
+  function xpathAll(expr) {
+    const r = document.evaluate(expr, document.body, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
+    const out = [];
+    for (let i = 0; i < r.snapshotLength; i++) out.push(r.snapshotItem(i));
+    return out;
   }
+  // A header whose own first non-blank text node reads "Ongoing battles" (so the ⓘ icon inside it
+  // doesn't matter).
+  const HEADING_XPATH = ".//*[self::div or self::span or self::h1 or self::h2 or self::h3 or self::h4 or self::p]" +
+    `[text()[normalize-space()][1][${LOWER}='ongoing battles']]`;
+  // The modal title: a leaf span/div reading exactly "Expected loot".
+  const TITLE_XPATH = `.//*[(self::span or self::div) and not(*) and ${LOWER}='expected loot']`;
   const isVisible = (el) => el.getClientRects().length > 0;
   // Every "Ongoing battles" header on the page (there can be more than one, e.g. a hidden copy for
   // another screen size): widen the search one ancestor at a time (at most 4) until a loot row turns
@@ -211,8 +219,7 @@
     rowCache = null;
     const found = [];
     let headings = 0;
-    for (const el of document.querySelectorAll("div, span, h1, h2, h3, h4, p")) {
-      if (!isAlertHeading(el)) continue;
+    for (const el of xpathAll(HEADING_XPATH)) {
       headings++;
       let node = el;
       for (let i = 0; i < 4 && node.parentElement; i++) {
@@ -273,9 +280,7 @@
   // ── DOM: "Expected loot" modal ────────────────────────────────────────────
   // The modal is a body-level portal; its title is a leaf element reading exactly "Expected loot".
   function findTitle() {
-    return Array.from(document.querySelectorAll("span, div")).find(
-      (e) => e.children.length === 0 && /^expected loot$/i.test(e.textContent.trim())
-    );
+    return xpathAll(TITLE_XPATH)[0];
   }
 
   // The modal header is a space-between flex (title left, × right), so a bare sibling of the title
@@ -353,10 +358,14 @@
     compute(title);
   }
 
+  // At most one check per THROTTLE_MS: the game changes its DOM many times a second (timers,
+  // animations), and re-checking on every frame was pure overhead — the loot row and the modal
+  // don't need faster than this.
+  const THROTTLE_MS = 300;
   function schedule() {
     if (!active || scheduled) return;
     scheduled = true;
-    requestAnimationFrame(() => { scheduled = false; tryRun(); });
+    setTimeout(() => { scheduled = false; tryRun(); }, THROTTLE_MS);
   }
 
   function activate() {
