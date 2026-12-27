@@ -13,7 +13,10 @@
 (function () {
   const CHANNEL = "warera-dmg-lines";
   const MARKER = "data-wops-round-dmg";
-  const CLICKS_GLYPH = "M10.76,8.69A0.76,0.76"; // the hits (cursor-click) icon in the stats row
+  // The hits icon in the stats row: the game shows a mouse-click icon on desktop and a finger-tap one
+  // on touch devices.
+  const HITS_GLYPHS = ["M10.76,8.69A0.76,0.76", "M10,9A1,1 0 0,1 11,8A1,1"];
+  const HITS_SELECTOR = HITS_GLYPHS.map((d) => `svg path[d^="${d}"]`).join(",");
   const DAMAGE_GLYPH = "M6.23316 8.59556";       // the damage (flame) icon in the stats row
   const POLL_MS = 30000;
   const ROUND_TTL_MS = 60000;
@@ -85,8 +88,9 @@
   // The stats row: the element holding both the hits icon and the damage icon. Its damage item is
   // the row child with the flame icon; ours is a clone of it (so it picks up the game's styling),
   // placed right after it.
+  const isStat = (el) => /^[\d.,\s]+[kKmMbB]?$/.test(el.textContent.trim()) && el.querySelectorAll("svg").length === 1;
   function findDamageItem() {
-    for (const p of document.querySelectorAll(`svg path[d^="${CLICKS_GLYPH}"]`)) {
+    for (const p of document.querySelectorAll(HITS_SELECTOR)) {
       let el = p;
       while (el.parentElement && el.parentElement !== document.body) {
         const parent = el.parentElement;
@@ -94,7 +98,8 @@
         if (flame) {
           let item = flame;
           while (item.parentElement && item.parentElement !== parent) item = item.parentElement;
-          if (item !== el && !item.hasAttribute(MARKER)) return item;
+          // The finger icon can be on buttons too: only accept "icon + number" next to "icon + number".
+          if (item !== el && !item.hasAttribute(MARKER) && isStat(el) && isStat(item)) return item;
           break;
         }
         el = parent;
