@@ -265,33 +265,16 @@
     return tile;
   }
 
-  // Buff/debuff come from each member's own user record (mu.getById only lists member ids), so this
-  // scans every member once per mu. A pill puts a member in "buff" (skills.attack.buffsPercent > 0)
-  // for 8h, then "debuff" (debuffsPercent > 0) for 15h. ~1s for 25 members; results cached per mu.
-  async function scanMemberBuffs(muId, members) {
-    if (!Array.isArray(members) || members.length === 0) {
-      if (state.muId === muId) { state.memberBuff = 0; state.memberDebuff = 0; scheduleInject(); }
-      return;
-    }
-    let buff = 0, debuff = 0;
-    for (const userId of members) {
-      if (state.muId !== muId) return; // navigated to another mu mid-scan — abandon stale work
-      try {
-        const raw = await browser.runtime.sendMessage({
-          type: "WARERA_OPS_FETCH",
-          endpoint: "user.getUserLite",
-          params: { userId },
-        });
-        const attack = (raw?.result?.data ?? raw)?.skills?.attack;
-        if (attack) {
-          if (attack.buffsPercent > 0) buff++;
-          if (attack.debuffsPercent > 0) debuff++;
-        }
-      } catch (_) { /* skip a member we couldn't load rather than dropping the whole count */ }
-    }
-    if (state.muId !== muId) return;
-    state.memberBuff = buff;
-    state.memberDebuff = debuff;
+  // Buff/debuff come from each member's own user record (mu.getById only lists member ids), through
+  // the batched lookup in mu-help-status.js. A pill gives a buff for 8h, then a debuff for 15h.
+  async function scanMemberBuffs(muId, ids) {
+    const { load, get, buffState } = window.WarEraOps.muMembers;
+    await load(ids, 60000);
+    if (state.muId !== muId) return; // navigated to another mu meanwhile
+    const states = ids.map(get).filter(Boolean).map(buffState);
+    const known = states.length > 0 || ids.length === 0; // null shows as "—" when nobody could be loaded
+    state.memberBuff = known ? states.filter((s) => s === "buff").length : null;
+    state.memberDebuff = known ? states.filter((s) => s === "debuff").length : null;
     scheduleInject();
   }
 

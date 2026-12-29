@@ -40,7 +40,7 @@ A browser extension (Firefox and Chrome, Manifest V3) that adds extra stats, a l
 ### Country & MU
 
 - **Country pages** — Region Diff and Country Bounty tiles, plus Tax Revenue and Damage Today tiles (whitelist-gated, hover Damage Today for the last 7 game days). Shows a "(proxy of X)" badge if the country is currently a proxy (see [Map](#map)).
-- **MU pages** — Bounty, # players in buff/debuff, Invested Money, and Damage Today (whitelist-gated, hover for the last 7 game days) tiles.
+- **MU pages** — Bounty, # players in buff/debuff, Invested Money, and Damage Today (whitelist-gated, hover for the last 7 game days) tiles. Every help request shows whether that player is in war or eco, green when to give health (eco, or war with a pill active) and red when to wait.
 - **Country/MU account pages** — total inventory value (money + all items at market price, plus open buy/sell market orders).
 
 ### Battles

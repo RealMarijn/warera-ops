@@ -2655,33 +2655,11 @@
   // battleId/pool are echoed straight back (rather than relying on an indirect reqId lookup) since
   // the panel renders many of these concurrently, one per visible row — the row to update is already
   // fully identified by (battleId, pool), the same key the panel keys its rows by.
-  const requestOwnPosition = async (battleId, roundId, pool, reqId) => {
-    const scopeParams = pool === "battle" ? { battleId } : { roundId };
-    try {
-      const raw = await trpcRaw("battleRanking.getUserRankingPosition", {
-        ...scopeParams, side: "merged", type: "user", dataType: "damage",
-      });
-      const p = (raw && raw.json) || raw || {};
-      const position = Number(p.position);
-      const value = position >= 1 ? Number(p.value) || 0 : 0;
-      window.postMessage(
-        { __wdl: CHANNEL, kind: "ownPosition", reqId, battleId, pool, position: position >= 1 ? position : -1, value },
-        location.origin
-      );
-    } catch (_) {
-      // null position (as opposed to -1) tells the panel this lookup itself failed — "unknown",
-      // not a confirmed "haven't fought here".
-      window.postMessage(
-        { __wdl: CHANNEL, kind: "ownPosition", reqId, battleId, pool, position: null, value: 0 },
-        location.origin
-      );
-    }
-  };
-
-  // Batched form: loot-sniper's periodic sweep over every visible row sends ONE requestOwnPositionBatch
-  // with the whole list instead of a requestOwnPosition each — turning ~130 single HTTP requests into a
-  // handful of batched ones (chunked), to stop that sweep from tripping 429s. Each answer is still
-  // posted back as a normal "ownPosition" message the panel already handles, keyed by (battleId, pool).
+  //
+  // loot-sniper's periodic sweep over every visible row sends ONE requestOwnPositionBatch with the
+  // whole list — a handful of batched requests (chunked) instead of ~130 single ones, to stop that
+  // sweep from tripping 429s. Each answer is posted back as its own "ownPosition" message, keyed by
+  // (battleId, pool): position -1 = hasn't fought there, null = the lookup itself failed.
   const OWN_BATCH_CHUNK = 25;
   const postOwn = (x, position, value) => window.postMessage(
     { __wdl: CHANNEL, kind: "ownPosition", reqId: x.reqId, battleId: x.battleId, pool: x.pool, position, value },
@@ -2705,6 +2683,30 @@
         postOwn(x, position >= 1 ? position : -1, value);
       });
     }
+  };
+
+  // Your damage in one round (see extension/round-damage.js). roundDamages.getUserDamagesBySides is
+  // your own { attacker, defender } split, the same data a hit's response carries. The game's code
+  // has it but it isn't in the public API docs, so if it ever fails: the (lagging) merged ranking.
+  // value null = both lookups failed.
+  const requestRoundDamage = async (roundId, reqId) => {
+    let value = null;
+    try {
+      const raw = await trpcRaw("roundDamages.getUserDamagesBySides", { roundId });
+      const sides = (raw && raw.json) || raw || {};
+      const sum = [sides.attacker, sides.defender].filter((v) => typeof v === "number");
+      if (sum.length) value = sum.reduce((a, b) => a + b, 0);
+    } catch (_) { /* fall back below */ }
+    if (value === null) {
+      try {
+        const raw = await trpcRaw("battleRanking.getUserRankingPosition", {
+          roundId, side: "merged", type: "user", dataType: "damage",
+        });
+        const p = (raw && raw.json) || raw || {};
+        value = Number(p.position) >= 1 ? Number(p.value) || 0 : 0;
+      } catch (_) { /* stays null */ }
+    }
+    window.postMessage({ __wdl: CHANNEL, kind: "ownRoundDamage", roundId, reqId, value }, location.origin);
   };
 
   // ---- SPA navigation (see extension/loot-sniper.js) ----------------------
@@ -2757,7 +2759,7 @@
     else if (d.kind === "setPanelPinned") setPanelPinned(d.panelId, !!d.pinned);
     else if (d.kind === "setCountryPanelPinned") setCountryPanelPinned(d.panelId, !!d.pinned);
     else if (d.kind === "requestBattleList") buildBattleList();
-    else if (d.kind === "requestOwnPosition") requestOwnPosition(d.battleId, d.roundId, d.pool, d.reqId);
+    else if (d.kind === "requestRoundDamage") requestRoundDamage(d.roundId, d.reqId);
     else if (d.kind === "requestOwnPositionBatch") requestOwnPositionBatch(d.list || []);
     else if (d.kind === "navigateTo") navigateTo(d.path);
     else if (d.kind === "requestCountryList") sendCountryList();
