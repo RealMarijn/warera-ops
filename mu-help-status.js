@@ -1,5 +1,6 @@
 // Feature: on a military unit's page, every help request shows whether that player is in war or eco,
 // coloured by whether to give them health: eco always, war only while their pill is active.
+// In your own unit there's also a "Help green" button, which helps only the green ones.
 //
 // War/eco is the same rule as the /paraatheid Discord command (services/citizen_cache.py and
 // readiness_mode in wareraNL-bot): the side with most skill points, except that a loot build (loot
@@ -96,7 +97,7 @@
       if (!m) continue;
       let box = avatar;
       while (box.parentElement !== row) box = box.parentElement;
-      if (box !== avatar) found.push({ box, userId: m[1] });
+      if (box !== avatar) found.push({ box, userId: m[1], helpId: avatar.id.slice(AVATAR_ID.length) });
     }
     return found;
   }
@@ -139,11 +140,97 @@
       ...(d.sub ? [line(d.sub, "font-size:10px;opacity:.85;")] : []));
   }
 
+  // ── "Help green" button ────────────────────────────────────────────────────
+  // The game can only help one request or all of them, so this presses the game's own Help buttons one
+  // by one. Only ever after a click by the player: WarEra's rules forbid automation, and this
+  // one-click version was checked with them first.
+  const HELP_ALL_ID = "mu-help-all-button"; // these two are the game's own element ids
+  const HELP_BUTTON_ID = "mu-help-btn-";
+  const GREEN_MARKER = "data-wops-help-green";
+  const HELP_TIMEOUT_MS = 15000;
+  const HELP_PAUSE_MS = 300;
+  const RESULT_MS = 4000;
+  const MAX_FAILED = 2; // then something is wrong (rate limit, connection), so don't keep trying
+
+  let progress = null; // button text during and just after a run
+
+  const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  async function waitUntil(condition, ms) {
+    for (const end = Date.now() + ms; Date.now() < end; await wait(50)) if (condition()) return true;
+    return condition();
+  }
+
+  // The game only shows a Help button on requests you can still help.
+  const helpButton = (helpId) => document.getElementById(HELP_BUTTON_ID + helpId);
+  // While any help is being sent, the game puts a spinner in front of the inner <button> of all of them.
+  const isReady = (el) => !!el.firstElementChild && el.firstElementChild.tagName === "BUTTON";
+  const isGreen = (r) => { const m = members.get(r.userId); return !!(m && m.mode && describe(m).give); };
+  const greenRequests = () => findRequests().filter((r) => isGreen(r) && helpButton(r.helpId));
+
+  // True once the game has accepted it, which removes the Help button. After a failure it comes back.
+  // Null if it turned out not to be needed anymore.
+  async function helpOne(helpId) {
+    const gone = () => !helpButton(helpId);
+    const ready = () => gone() || isReady(helpButton(helpId));
+    if (!await waitUntil(ready, HELP_TIMEOUT_MS)) return false;
+    if (gone()) return null;
+    helpButton(helpId).click();
+    if (!await waitUntil(() => !ready() || gone(), 1500)) return false; // the click did nothing
+    await waitUntil(ready, HELP_TIMEOUT_MS);
+    return waitUntil(gone, 300);
+  }
+
+  async function helpGreen() {
+    if (progress) return;
+    const canGoOn = () => active && !!document.getElementById(HELP_ALL_ID); // still on your unit's page
+    const queue = greenRequests().map((r) => r.helpId);
+    let helped = 0, failed = 0;
+    for (let i = 0; i < queue.length && failed < MAX_FAILED && canGoOn(); i++) {
+      progress = `Helping ${i + 1} of ${queue.length}…`;
+      renderGreenButton();
+      // Someone may have been helped by others, or their pill may have run out, since the click.
+      if (!greenRequests().some((r) => r.helpId === queue[i])) continue;
+      const ok = await helpOne(queue[i]);
+      if (ok) helped++;
+      else if (ok === false && canGoOn()) failed++;
+      await wait(HELP_PAUSE_MS);
+    }
+    progress = failed ? `Helped ${helped}, ${failed} failed` : `Helped ${helped}`;
+    renderGreenButton();
+    await wait(RESULT_MS);
+    progress = null;
+    renderGreenButton();
+  }
+
+  function renderGreenButton() {
+    const helpAll = document.getElementById(HELP_ALL_ID); // only there in your own unit
+    let button = document.querySelector(`[${GREEN_MARKER}]`);
+    if (!active || !helpAll) { if (button) button.remove(); return; }
+    const count = greenRequests().length;
+    const text = progress || (count ? `Help green (${count})` : "No green left to help");
+    if (!button) {
+      button = document.createElement("button");
+      button.type = "button";
+      button.title = "Helps only the players marked green: eco, or war with a pill active. Only requests that are loaded in the list.";
+      button.addEventListener("click", helpGreen);
+    }
+    // Last in the game's two-column grid but shown first, on a line of its own.
+    if (button.parentElement !== helpAll.parentElement) helpAll.parentElement.appendChild(button);
+    if (button.getAttribute(GREEN_MARKER) === text) return;
+    button.setAttribute(GREEN_MARKER, text);
+    button.textContent = text;
+    button.disabled = !!progress || !count;
+    button.style.cssText = "grid-column:1 / -1;order:-1;min-height:32px;padding:6px 10px;border-radius:6px;font:inherit;" +
+      `font-size:12px;font-weight:700;border:1px solid ${GIVE.color}55;color:${GIVE.color};background:${GIVE.background};` +
+      (button.disabled ? "cursor:default;opacity:.6;" : "cursor:pointer;");
+  }
+
   function sync() {
     if (!active || !onMuPage()) return;
     const requests = findRequests();
-    if (!requests.length) return;
     for (const r of requests) renderLabel(r.box, members.get(r.userId));
+    renderGreenButton();
+    if (!requests.length) return;
     if (document.hidden) return;
     const now = Date.now();
     const due = [...new Set(requests.map((r) => r.userId))].filter((id) =>
@@ -186,7 +273,7 @@
     active = false;
     if (pathTimer) { clearInterval(pathTimer); pathTimer = null; }
     stopWatching();
-    document.querySelectorAll(`[${MARKER}]`).forEach((n) => n.remove());
+    document.querySelectorAll(`[${MARKER}], [${GREEN_MARKER}]`).forEach((n) => n.remove());
   }
 
   window.WarEraOps.registerFeature({ name: "muHelpStatus", activate, deactivate });

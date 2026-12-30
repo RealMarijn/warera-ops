@@ -25,7 +25,11 @@
   const K_TABS = "opsWindowTabs";
   const K_ACTIVE = "opsWindowActiveTab";
   const K_RECT = "opsWindowRect";
-  const DEFAULT_TABS = ["loot-sniper", "profit", "craft-advisor", "workforce", "settings"];
+  const DEFAULT_TABS = ["loot-sniper", "battle-loot", "profit", "craft-advisor", "workforce", "settings"];
+  // Tabs added after people already had a stored layout: opened for them once, next to the loot sniper.
+  // From then on it's theirs to close.
+  const ADDED_TABS = ["battle-loot"];
+  const K_ADDED = "opsWindowAddedTabs";
   // Tab ids that were renamed: a stored layout using the old id gets the new one.
   const TAB_ALIASES = { "craft-calc": "craft-advisor" };
   const migrateTabs = (ids) => [...new Set(ids.map((id) => TAB_ALIASES[id] || id))];
@@ -634,8 +638,14 @@
     if (K_LAUNCHER in changes) { launcherEnabled = changes[K_LAUNCHER].newValue !== false; updateLauncher(); }
   });
 
-  browser.storage.local.get([K_VISIBLE, K_TABS, K_ACTIVE, K_RECT, K_SHEET, K_LAUNCHER, K_LAUNCHER_POS]).then(async (v) => {
+  browser.storage.local.get([K_VISIBLE, K_TABS, K_ACTIVE, K_RECT, K_SHEET, K_LAUNCHER, K_LAUNCHER_POS, K_ADDED]).then(async (v) => {
     if (Array.isArray(v[K_TABS])) openTabs = migrateTabs(v[K_TABS]);
+    const added = ADDED_TABS.filter((id) => !(v[K_ADDED] || []).includes(id));
+    if (added.length) {
+      openTabs = openTabs.filter((id) => !added.includes(id));
+      openTabs.splice(openTabs.indexOf("loot-sniper") + 1, 0, ...added);
+      browser.storage.local.set({ [K_ADDED]: ADDED_TABS, ...(Array.isArray(v[K_TABS]) ? { [K_TABS]: openTabs } : {}) });
+    }
     activeTab = TAB_ALIASES[v[K_ACTIVE]] || v[K_ACTIVE] || null;
     rect = v[K_RECT] || null;
     if (typeof v[K_SHEET] === "number") sheetFrac = Math.max(SHEET_MIN, Math.min(SHEET_MAX, v[K_SHEET]));

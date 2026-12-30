@@ -34,13 +34,14 @@ A browser extension (Firefox and Chrome, Manifest V3) that adds extra stats, a l
 - **Inventory page** — "Export JSON" button next to Craft/Dismantle, for your full items and equipment.
 - **Market page** — the total price (market tax included) and number of your own equipment offers, in the "Equipment offers" header.
 - **Craft advisor** (window tab) — per rarity, the expected profit and ROI of crafting one item at today's market prices (per-roll prices when logged in). Below it, **Plan a craft run**: pick a rarity and a gold budget; your scraps, steel, gold and market tax are filled in from the game, and it shows how many you can craft, what to buy, the likely profit with a likely range, and the chance of ending in profit (simulated, rolls included when logged in).
+- **Battle loot** (window tab) — the equipment you really got from battles, per day: how many of each rarity, the total value, and each item with its stats and value (exact stats when logged in, WarEra's averages otherwise). Loads the newest 100 items, older days on request. Cases and money aren't included.
 - **Employee** (window tab + Companies page) — advice for your hired employees: warnings (losing money, close to quitting, retiring soon, broken or worn tool, trait mismatches like a Loner with coworkers), which tool to give to whom (free tools and swaps between employees), better arrangements across your companies (checked with the game's own simulator), who to replace, and the best training card and hiring candidate marked right in the game's Train and Recruit dialogs. On the Companies page every employee gets a small badge row (days until retirement, top warnings). Advice only — it never moves, fires, hires or trains anyone.
 - **Top HUD, while debuffed** — a small pill next to the debuff countdown showing how much HP/Hunger you can spend right now and still regen back to full before the debuff ends.
 
 ### Country & MU
 
 - **Country pages** — Region Diff and Country Bounty tiles, plus Tax Revenue and Damage Today tiles (whitelist-gated, hover Damage Today for the last 7 game days). Shows a "(proxy of X)" badge if the country is currently a proxy (see [Map](#map)).
-- **MU pages** — Bounty, # players in buff/debuff, Invested Money, and Damage Today (whitelist-gated, hover for the last 7 game days) tiles. Every help request shows whether that player is in war or eco, green when to give health (eco, or war with a pill active) and red when to wait.
+- **MU pages** — Bounty, # players in buff/debuff, Invested Money, and Damage Today (whitelist-gated, hover for the last 7 game days) tiles. Every help request shows whether that player is in war or eco, green when to give health (eco, or war with a pill active) and red when to wait. In your own MU a **Help green** button helps only the green ones, with one click.
 - **Country/MU account pages** — total inventory value (money + all items at market price, plus open buy/sell market orders).
 
 ### Battles

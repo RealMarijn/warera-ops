@@ -315,6 +315,9 @@
     wireSection(root, { kind: "craft", path: "craft-profit", countLabel: "crafts" });
   }
 
+  // For battle-loot.js, which shows the same kind of item tables.
+  window.WarEraOps.itemView = { esc, formatMoney, itemLabel, statsLabel, ensureStyles, RARITY_ORDER, RARITY_COLORS };
+
   // ── window tabs ─────────────────────────────────────────────────────────────────────────────────
   opsWindow.registerTab({
     id: "profit",
