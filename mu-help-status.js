@@ -151,8 +151,12 @@
   const HELP_PAUSE_MS = 300;
   const RESULT_MS = 4000;
   const MAX_FAILED = 2; // then something is wrong (rate limit, connection), so don't keep trying
+  // "Show more" presses per run, each one request by the game for 5 players. Normally at most 4 are needed
+  // (25 members); 10 covers everyone having two open requests (one per 12 hours, open for 24).
+  const MAX_PAGES = 10;
 
   let progress = null; // button text during and just after a run
+  let loadingRest = false;
 
   const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   async function waitUntil(condition, ms) {
@@ -180,9 +184,61 @@
     return waitUntil(gone, 300);
   }
 
+  const canGoOn = () => active && !!document.getElementById(HELP_ALL_ID); // still on your unit's page
+
+  // The game's "Show more" button, or null when the whole list is loaded. It has no id and its text
+  // depends on the language, so it's found by its place: right before the list with the requests.
+  function showMoreButton() {
+    const helpAll = document.getElementById(HELP_ALL_ID);
+    const first = document.querySelector(`[id^="${AVATAR_ID}"]`);
+    let el = first && first.closest("li");
+    for (; helpAll && el && el.parentElement && !el.parentElement.contains(helpAll); el = el.parentElement) {
+      const before = el.previousElementSibling;
+      if (before && before.querySelector("button") && !before.querySelector(`[id^="${AVATAR_ID}"]`)) return before;
+    }
+    return null;
+  }
+
+  // Press "Show more" until every request is in the list. False if that didn't work out.
+  async function loadRest() {
+    const size = () => document.querySelectorAll(`[id^="${AVATAR_ID}"]`).length;
+    for (let page = 0; page < MAX_PAGES && canGoOn(); page++) {
+      const ready = () => !showMoreButton() || isReady(showMoreButton());
+      if (!await waitUntil(ready, HELP_TIMEOUT_MS)) return false;
+      const button = showMoreButton();
+      if (!button) return true;
+      const before = size();
+      const grown = () => !showMoreButton() || size() > before;
+      button.click();
+      await waitUntil(() => !ready() || grown(), 1500);
+      await waitUntil(ready, HELP_TIMEOUT_MS);
+      if (!await waitUntil(grown, 300)) return false;
+    }
+    return !showMoreButton();
+  }
+
+  // Load the rest of the list, and then look up everyone in it at once.
+  async function loadEveryone() {
+    if (!showMoreButton()) return true;
+    loadingRest = true;
+    renderGreenButton();
+    try {
+      const complete = await loadRest();
+      const ids = findRequests().map((r) => r.userId);
+      ids.forEach((id) => lastTried.set(id, Date.now()));
+      await Promise.race([load(ids, MAX_AGE_MS), wait(HELP_TIMEOUT_MS)]);
+      return complete;
+    } finally {
+      loadingRest = false;
+      sync();
+    }
+  }
+
   async function helpGreen() {
     if (progress) return;
-    const canGoOn = () => active && !!document.getElementById(HELP_ALL_ID); // still on your unit's page
+    progress = "Loading the whole list…"; // before anything is awaited, so a double click starts only one run
+    const complete = await loadEveryone();
+    const unchecked = findRequests().filter((r) => !members.has(r.userId) && helpButton(r.helpId)).length;
     const queue = greenRequests().map((r) => r.helpId);
     let helped = 0, failed = 0;
     for (let i = 0; i < queue.length && failed < MAX_FAILED && canGoOn(); i++) {
@@ -195,7 +251,8 @@
       else if (ok === false && canGoOn()) failed++;
       await wait(HELP_PAUSE_MS);
     }
-    progress = failed ? `Helped ${helped}, ${failed} failed` : `Helped ${helped}`;
+    progress = `Helped ${helped}` + (failed ? `, ${failed} failed` : "") +
+      (unchecked ? `, ${unchecked} not checked` : "") + (complete ? "" : ", list not fully loaded");
     renderGreenButton();
     await wait(RESULT_MS);
     progress = null;
@@ -207,11 +264,12 @@
     let button = document.querySelector(`[${GREEN_MARKER}]`);
     if (!active || !helpAll) { if (button) button.remove(); return; }
     const count = greenRequests().length;
-    const text = progress || (count ? `Help green (${count})` : "No green left to help");
+    const more = !!showMoreButton(); // then there may be green ones that aren't in the list yet
+    const text = progress || (count ? `Help green (${count}${more ? "+" : ""})` : more ? "Help green (load more)" : "No green left to help");
     if (!button) {
       button = document.createElement("button");
       button.type = "button";
-      button.title = "Helps only the players marked green: eco, or war with a pill active. Only requests that are loaded in the list.";
+      button.title = "Helps only the players marked green: eco, or war with a pill active. Loads the whole list first.";
       button.addEventListener("click", helpGreen);
     }
     // Last in the game's two-column grid but shown first, on a line of its own.
@@ -219,7 +277,7 @@
     if (button.getAttribute(GREEN_MARKER) === text) return;
     button.setAttribute(GREEN_MARKER, text);
     button.textContent = text;
-    button.disabled = !!progress || !count;
+    button.disabled = !!progress || !(count || more);
     button.style.cssText = "grid-column:1 / -1;order:-1;min-height:32px;padding:6px 10px;border-radius:6px;font:inherit;" +
       `font-size:12px;font-weight:700;border:1px solid ${GIVE.color}55;color:${GIVE.color};background:${GIVE.background};` +
       (button.disabled ? "cursor:default;opacity:.6;" : "cursor:pointer;");
@@ -231,7 +289,7 @@
     for (const r of requests) renderLabel(r.box, members.get(r.userId));
     renderGreenButton();
     if (!requests.length) return;
-    if (document.hidden) return;
+    if (document.hidden || loadingRest) return;
     const now = Date.now();
     const due = [...new Set(requests.map((r) => r.userId))].filter((id) =>
       now - (members.has(id) ? members.get(id).at : 0) >= MAX_AGE_MS && now - (lastTried.get(id) || 0) >= RETRY_MS);
