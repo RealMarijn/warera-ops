@@ -1,7 +1,8 @@
 // Feature: while the top-HUD "debuff" pill (the post-pill cooldown before you can pill again) is
 // showing, draws a thin red line directly on the Health and Hunger bars at the "safe floor" level —
 // the lowest the stat can drop to and still regen back to full before the debuff ends — with the
-// spendable amount ("↓N") labelled in red just to its left. Red for both, since this is specifically
+// spendable amount ("↓N") labelled in red in the middle of the bar. On a phone the bars are too narrow
+// for that label, so there the amounts go next to the debuff countdown instead. Red for both, since this is specifically
 // about what's safe to burn *during* the debuff (red state), not the buff (green) state. Useful if
 // you plan to keep fighting in cheap gear during the cooldown rather than sit out waiting to regen.
 // Energy is deliberately excluded — only Health and Hunger regen this way.
@@ -24,6 +25,7 @@
   const FEATURE_KEY = "spendableRegenEnabled";
   const REGEN_RATE = 0.10; // 10% of max per full-hour tick
   const MS_PER_HOUR = 3600 * 1000;
+  const NARROW_BAR_PX = 200; // below this, a label on the bar covers the game's own numbers (phones: ~110)
 
   // rankings.js's FULL_ICONS.userHealth / userHunger glyphs. Deliberately not matching the
   // lightning-bolt Energy icon — Energy doesn't regen this way, so it's never included.
@@ -50,19 +52,35 @@
     return ((h * 60 + mi) * 60 + s) * 1000;
   }
 
-  function findDebuffPill() {
-    for (const path of document.querySelectorAll(`svg path[d^="${INDEBUFF_PATH_PREFIX}"]`)) {
-      const pill = path.closest('[aria-haspopup="dialog"]');
-      if (!pill) continue;
-      const ms = parseCountdownMs(pill.textContent);
-      if (ms == null) continue;
-      return { pill, ms };
+  // The game's own top bar, the same element on PC and mobile. Don't look for aria-haspopup="dialog"
+  // in it: the game only sets that for its hover tooltips, so on a touch screen it isn't there.
+  const HUD_ID = "layoutUserMenu";
+
+  // The first non-null read(ancestor), going up from *el* within the HUD. The closest one wins, so
+  // this can't read a sibling bar's numbers.
+  function readUpwards(el, hud, read) {
+    for (let a = el.parentElement; a && a !== hud; a = a.parentElement) {
+      const result = read(a);
+      if (result != null) return result;
     }
     return null;
   }
 
-  // Scoped to one bar's own wrapper (not the whole document) so this can't accidentally read a
-  // sibling bar's numbers — each bar is its own separate aria-haspopup wrapper in the HUD.
+  // { pill, ms until the debuff ends }, or null. The glyph is also on the avatar, but without a countdown.
+  function findDebuffPill(hud) {
+    for (const path of hud.querySelectorAll(`svg path[d^="${INDEBUFF_PATH_PREFIX}"]`)) {
+      const found = readUpwards(path, hud, (pill) => {
+        const ms = parseCountdownMs(pill.textContent);
+        return ms == null ? null : { pill, ms };
+      });
+      if (!found) continue;
+      // Its outermost wrapper: the one that sits next to the other pills.
+      while (found.pill.parentElement.textContent === found.pill.textContent) found.pill = found.pill.parentElement;
+      return found;
+    }
+    return null;
+  }
+
   function readCurrentMax(wrapper) {
     for (const span of wrapper.querySelectorAll("span")) {
       const text = (span.textContent || "").trim();
@@ -86,18 +104,13 @@
 
   // Health + Hunger bars specifically, matched by their own icon glyph — never Energy, regardless
   // of whether Energy also happens to show a regen-preview stripe.
-  function findTrackedBars() {
+  function findTrackedBars(hud) {
     const out = [];
-    const seen = new Set();
-    for (const path of document.querySelectorAll("svg path")) {
+    for (const path of hud.querySelectorAll("svg path")) {
       const d = path.getAttribute("d") || "";
       if (!d.startsWith(HEALTH_ICON_PREFIX) && !d.startsWith(HUNGER_ICON_PREFIX)) continue;
-      const wrapper = path.closest('[aria-haspopup="dialog"]');
-      if (!wrapper || seen.has(wrapper)) continue;
-      seen.add(wrapper);
-      const cm = readCurrentMax(wrapper);
-      if (!cm || !cm.labelRow) continue;
-      out.push(cm);
+      const bar = readUpwards(path, hud, readCurrentMax);
+      if (bar && !out.some((b) => b.card === bar.card)) out.push(bar);
     }
     return out;
   }
@@ -150,12 +163,12 @@
   // the track and of the label row's own overlay wrapper), the same "position:absolute; inset:0"
   // overlay idiom WarEra's own label row already uses on that element — reused rather than
   // touching the track's own inline style, which React fully re-writes on every render anyway.
-  function renderFloorMarker(bar, ticks, floorValue, amount) {
+  function renderFloorMarker(bar, ticks, floorValue, amount, key, withLabel) {
     if (!bar.card) return;
     const pct = Math.max(0, Math.min(100, (floorValue / bar.max) * 100));
 
     const overlay = document.createElement("div");
-    overlay.setAttribute(LINE_ATTR, "1");
+    overlay.setAttribute(LINE_ATTR, key);
     Object.assign(overlay.style, { position: "absolute", inset: "0", pointerEvents: "none" });
     overlay.title =
       "Safe to spend right now and still regen to full before your debuff ends " +
@@ -168,6 +181,10 @@
       position: "absolute", top: "0", bottom: "0", left: pct + "%",
       width: "2px", background: RED, boxShadow: "0 0 0 1px #000, " + RED_HALO,
     });
+
+    overlay.appendChild(line);
+    bar.card.appendChild(overlay);
+    if (!withLabel) return;
 
     // Tried floating this entirely above the bar instead of centered on it, to dodge WarEra's own
     // current/max text — reverted: the Health bar sits right at the top of the HUD, right at the top
@@ -189,27 +206,56 @@
       padding: "0 3px", borderRadius: "3px", lineHeight: "1.5", whiteSpace: "nowrap",
     });
 
-    overlay.appendChild(line);
     overlay.appendChild(label);
-    bar.card.appendChild(overlay);
+  }
+
+  // For narrow bars: the amounts of all bars together, each with its bar's own icon, in the free space
+  // after the debuff countdown.
+  function renderAmountsPill(debuffPill, entries, key) {
+    const pill = document.createElement("div");
+    pill.setAttribute(LINE_ATTR, key);
+    Object.assign(pill.style, {
+      display: "inline-flex", alignItems: "center", gap: "6px", flexShrink: "0", pointerEvents: "none",
+      background: "rgba(0,0,0,0.75)", boxShadow: "0 0 0 1px rgba(255,255,255,0.1)",
+      color: RED, textShadow: RED_HALO, fontWeight: "700", fontSize: "11px",
+      padding: "0 5px", borderRadius: "5px", lineHeight: "1.5", whiteSpace: "nowrap",
+    });
+    for (const { bar, amount } of entries) {
+      const item = document.createElement("span");
+      Object.assign(item.style, { display: "inline-flex", alignItems: "center", gap: "2px" });
+      const icon = bar.labelRow.querySelector("svg");
+      if (icon) item.appendChild(icon.cloneNode(true));
+      item.append("↓" + fmtAmt(amount));
+      pill.appendChild(item);
+    }
+    debuffPill.after(pill);
   }
 
   function sync() {
     if (!active || !window.WarEraOps.isEnabled() || !featureEnabled) { removeLabel(); return; }
-    const debuff = findDebuffPill();
+    const hud = document.getElementById(HUD_ID);
+    const debuff = hud && findDebuffPill(hud);
     if (!debuff) { removeLabel(); return; } // not debuffed (buffed, or neither) — nothing to show
-    const bars = findTrackedBars();
+    const bars = findTrackedBars(hud);
     if (bars.length === 0) { removeLabel(); return; }
 
     const now = Date.now();
     const ticks = ticksBeforeDeadline(now, now + debuff.ms);
 
+    const narrow = bars.some((bar) => bar.card && bar.card.clientWidth < NARROW_BAR_PX);
+
+    // Leave it alone while nothing changed: this runs on every DOM change, including our own.
+    const key = [ticks, narrow, ...bars.map((bar) => `${bar.current}/${bar.max}`)].join(" ");
+    const drawn = Array.from(hud.querySelectorAll(`[${LINE_ATTR}]`));
+    if (drawn.length === bars.length + (narrow ? 1 : 0) && drawn.every((el) => el.getAttribute(LINE_ATTR) === key)) return;
+
     removeLabel();
-    for (const bar of bars) {
+    const entries = bars.map((bar) => {
       const floorValue = computeFloor(bar, ticks);
-      const amount = computeSpendable(bar, floorValue);
-      renderFloorMarker(bar, ticks, floorValue, amount);
-    }
+      return { bar, floorValue, amount: computeSpendable(bar, floorValue) };
+    });
+    for (const e of entries) renderFloorMarker(e.bar, ticks, e.floorValue, e.amount, key, !narrow);
+    if (narrow) renderAmountsPill(debuff.pill, entries, key);
   }
 
   let active = false;
